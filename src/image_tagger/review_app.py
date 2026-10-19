@@ -22,7 +22,7 @@ import numpy as np
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
-from PIL import Image
+from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 from send2trash import send2trash
 
@@ -235,6 +235,8 @@ def ensure_review_metadata(metadata_path: Path, image_paths: list[Path]) -> None
     for image_path in image_paths:
         if image_path.resolve() in represented_paths:
             continue
+        with Image.open(image_path) as source_image:
+            width, height = ImageOps.exif_transpose(source_image).size
         row = dict.fromkeys(csv_columns, "")
         row.update(
             {
@@ -242,6 +244,8 @@ def ensure_review_metadata(metadata_path: Path, image_paths: list[Path]) -> None
                 "status": "ok",
                 "original_filepath": str(image_path.resolve()),
                 "original_filename": image_path.name,
+                "width": str(width),
+                "height": str(height),
             }
         )
         new_rows.append(row)
@@ -291,7 +295,7 @@ def detect_clip_corners(
 ) -> tuple[tuple[int, int], list[list[float]], str | None]:
     """Return image dimensions and detected perspective corners."""
     with Image.open(image_path) as opened_image:
-        source = opened_image.convert("RGB")
+        source = ImageOps.exif_transpose(opened_image).convert("RGB")
     background_hint = transform._background_hint(source)
     background: str | None = "#{:02x}{:02x}{:02x}".format(*background_hint.color_rgb)
     if algorithm == "llm":
@@ -315,7 +319,7 @@ def detect_clip_corners(
 def apply_clip(image_path: Path, request: ClipRequest) -> None:
     """Replace an image with an interactively selected perspective crop."""
     with Image.open(image_path) as opened_image:
-        source = opened_image.convert("RGB")
+        source = ImageOps.exif_transpose(opened_image).convert("RGB")
     corners = np.asarray(request.points, dtype=np.float32)
     if not np.isfinite(corners).all():
         raise ValueError("The selected crop points do not form a valid quadrilateral.")
@@ -422,12 +426,8 @@ def review_items(metadata_path: Path) -> list[dict[str, Any]]:
         except (TypeError, ValueError):
             metadata_width = 0
             metadata_height = 0
-        if metadata_width > 0 and metadata_height > 0:
-            item["display_width"] = metadata_width
-            item["display_height"] = metadata_height
-        else:
-            with Image.open(image_path) as source_image:
-                item["display_width"], item["display_height"] = source_image.size
+        item["display_width"] = metadata_width
+        item["display_height"] = metadata_height
         item["metadata_width"] = str(item.get("width", "")).strip()
         item["metadata_height"] = str(item.get("height", "")).strip()
         item["tags_text"] = "\n".join(

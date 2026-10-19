@@ -1916,7 +1916,13 @@ def test_review_app_updates_one_based_metadata_row(
     )
     client = TestClient(review_app.app)
 
-    response = client.get("/")
+    def fail_image_open(*args: object, **kwargs: object) -> None:
+        """Reject image reads when review metadata already has dimensions."""
+        raise AssertionError("review unexpectedly opened an image")
+
+    with monkeypatch.context() as metadata_only:
+        metadata_only.setattr(review_app.Image, "open", fail_image_open)
+        response = client.get("/")
     assert response.status_code == 200
     assert "Image Metadata Review" in response.text
     assert image_filename.name in response.text
@@ -2005,7 +2011,6 @@ def test_review_app_updates_one_based_metadata_row(
         '<span class="image-dimensions"><span>8</span>x<span>8</span></span>'
         in response.text
     )
-
     first_image_src = re.search(r'src="(/images/sample\.jpg\?v=\d+)"', response.text)
     assert first_image_src is not None
     refreshed_response = client.get("/")
@@ -2262,7 +2267,10 @@ def test_review_app_updates_one_based_metadata_row(
     assert (tmp_path / "memes" / "final_name.jpg").exists()
 
 
-def test_review_app_toggles_legacy_image_hidden_status(tmp_path: Path) -> None:
+def test_review_app_toggles_legacy_image_hidden_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Show legacy rows and persist hidden status from the review card."""
     uploads_dir = tmp_path / "uploads"
     uploads_dir.mkdir()
@@ -2288,6 +2296,12 @@ def test_review_app_toggles_legacy_image_hidden_status(tmp_path: Path) -> None:
         write_test_stackmap(uploads_dir),
     )
     client = TestClient(review_app.app)
+
+    def fail_image_open(*args: object, **kwargs: object) -> None:
+        """Reject image reads while rendering legacy metadata."""
+        raise AssertionError("review unexpectedly opened an image")
+
+    monkeypatch.setattr(review_app.Image, "open", fail_image_open)
 
     response = client.get("/")
     assert response.status_code == 200
@@ -2657,7 +2671,10 @@ def test_prune_prefers_complete_then_newer_duplicates_and_fixes_sizes(
     complete_path = uploads_dir / "complete.jpg"
     newer_path = uploads_dir / "newer.jpg"
     Image.new("RGB", (20, 10)).save(complete_path)
-    Image.new("RGB", (10, 30)).save(newer_path)
+    oriented_image = Image.new("RGB", (10, 30))
+    orientation = oriented_image.getexif()
+    orientation[274] = 6
+    oriented_image.save(newer_path, exif=orientation)
     metadata_filename = uploads_dir / "image_metadata.csv"
     with metadata_filename.open("w", newline="", encoding="utf-8") as metadata_file:
         writer = csv.DictWriter(metadata_file, fieldnames=csv_columns)
@@ -2718,8 +2735,8 @@ def test_prune_prefers_complete_then_newer_duplicates_and_fixes_sizes(
     assert rows_by_name[complete_path.name]["width"] == "20"
     assert rows_by_name[complete_path.name]["height"] == "10"
     assert rows_by_name[newer_path.name]["description"] == "Newer row."
-    assert rows_by_name[newer_path.name]["width"] == "10"
-    assert rows_by_name[newer_path.name]["height"] == "30"
+    assert rows_by_name[newer_path.name]["width"] == "30"
+    assert rows_by_name[newer_path.name]["height"] == "10"
 
 
 def test_review_metadata_cleans_backup_on_keyboard_interrupt(
@@ -2853,6 +2870,8 @@ def test_review_metadata_creates_blank_rows_for_all_directory_images(
     assert metadata_df["clean_filename"].tolist() == ["", "", ""]
     assert metadata_df["tags"].tolist() == ["", "", ""]
     assert metadata_df["description"].tolist() == ["", "", ""]
+    assert metadata_df["width"].tolist() == [8, 2001, 9]
+    assert metadata_df["height"].tolist() == [8, 3, 7]
 
     response = TestClient(review_app.app).get("/")
     assert response.status_code == 200
