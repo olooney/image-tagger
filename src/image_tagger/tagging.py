@@ -6,7 +6,7 @@ import time
 import traceback
 import uuid
 from collections.abc import Callable, Hashable, Iterable, Mapping
-from datetime import datetime
+from datetime import datetime, timezone
 from importlib import resources
 from io import BytesIO
 from pathlib import Path
@@ -15,11 +15,11 @@ from urllib.parse import urlsplit
 
 import pandas as pd
 import requests
-from PIL import Image
+from PIL import Image, ImageOps
 from pydantic import BaseModel, create_model
 
 from .compare import base64_encode_image, resize_image_to_fit
-from .constants import CSV_COLUMNS, REVIEW_ID_COLUMN, WELCOME_EXTENSIONS
+from .constants import CSV_COLUMNS, HIDDEN_COLUMN, REVIEW_ID_COLUMN, WELCOME_EXTENSIONS
 from .util import Pathish
 from .vision import (
     VisionModelClientAdapter,
@@ -46,6 +46,94 @@ IMAGE_PROMPT_TEMPLATE: str = (
 
 # Backward-compatible alias used throughout tests and CLI code.
 csv_columns = CSV_COLUMNS
+
+
+def is_hidden_metadata_value(value: Any) -> bool:
+    """Return whether a metadata value explicitly marks an image hidden."""
+    return str(value).strip().casefold() in {"1", "true", "yes"}
+
+
+def metadata_row_current_path(row: Mapping[str, Any]) -> Path | None:
+    """Return the current path represented by a metadata row."""
+    original_filepath = str(row.get("original_filepath", "")).strip()
+    if not original_filepath:
+        return None
+    original_path = Path(original_filepath)
+    clean_filename = str(row.get("clean_filename", "")).strip()
+    candidates = [original_path]
+    if clean_filename:
+        candidates.append(original_path.with_name(clean_filename))
+    return next((path.resolve() for path in candidates if path.is_file()), original_path.resolve())
+
+
+def metadata_row_preference_key(
+    row: Mapping[str, Any],
+    position: int = 0,
+) -> tuple[int, float, int]:
+    """Rank metadata rows by completeness, timestamp, then source order."""
+    filled_count = sum(bool(str(value).strip()) for value in row.values())
+    timestamp = str(row.get("timestamp", "")).strip()
+    try:
+        parsed_timestamp = datetime.fromisoformat(timestamp)
+        if parsed_timestamp.tzinfo is None:
+            parsed_timestamp = parsed_timestamp.replace(tzinfo=timezone.utc)
+        recency = parsed_timestamp.astimezone(timezone.utc).timestamp()
+    except (OverflowError, ValueError):
+        recency = float("-inf")
+    return filled_count, recency, position
+
+
+def hidden_metadata_paths(metadata_filename: Pathish | None) -> set[Path]:
+    """Return resolved image paths explicitly marked hidden in metadata."""
+    if metadata_filename is None:
+        return set()
+    metadata_path = Path(metadata_filename)
+    if not metadata_path.is_file():
+        return set()
+
+    hidden_paths: set[Path] = set()
+    with metadata_path.open(newline="", encoding="utf-8") as metadata_file:
+        for row in csv.DictReader(metadata_file):
+            if not is_hidden_metadata_value(row.get("hidden", "")):
+                continue
+            original_filepath = row.get("original_filepath", "").strip()
+            if not original_filepath:
+                continue
+            original_path = Path(original_filepath)
+            hidden_paths.add(original_path.resolve())
+            clean_filename = row.get("clean_filename", "").strip()
+            if clean_filename:
+                hidden_paths.add(original_path.with_name(clean_filename).resolve())
+    return hidden_paths
+
+
+def set_metadata_path_hidden(metadata_filename: Pathish, image_path: Pathish) -> bool:
+    """Mark metadata rows representing one image path as hidden."""
+    metadata_path = Path(metadata_filename)
+    if not metadata_path.is_file():
+        return False
+    ensure_metadata_columns(metadata_path, [HIDDEN_COLUMN])
+    metadata_df = pd.read_csv(metadata_path, keep_default_na=False)
+    target_path = Path(image_path).resolve()
+    matching_indices: list[Hashable] = []
+    for index, row in metadata_df.iterrows():
+        original_filepath = str(row.get("original_filepath", "")).strip()
+        if not original_filepath:
+            continue
+        original_path = Path(original_filepath)
+        candidate_paths = {original_path.resolve()}
+        clean_filename = str(row.get("clean_filename", "")).strip()
+        if clean_filename:
+            candidate_paths.add(original_path.with_name(clean_filename).resolve())
+        if target_path in candidate_paths:
+            matching_indices.append(index)
+    if not matching_indices:
+        return False
+    metadata_df[HIDDEN_COLUMN] = metadata_df[HIDDEN_COLUMN].astype(object)
+    for index in matching_indices:
+        metadata_df.at[index, HIDDEN_COLUMN] = "True"
+    metadata_df.to_csv(metadata_path, index=False)
+    return True
 
 
 def image_tag_response_model(categories: list[str]) -> type[BaseModel]:
@@ -206,14 +294,17 @@ def tag_image(
         url = filepath_string
         filename = urlsplit(url).path.split("/")[-1]
         response = requests.get(url)
-        image = Image.open(BytesIO(response.content))
-        image = resize_image_to_fit(image)
+        opened_image = Image.open(BytesIO(response.content))
     else:
         image_path = Path(filepath)
         filename = image_path.name
-        image = resize_image_to_fit(image_path)
+        opened_image = Image.open(image_path)
 
-    base64_image_data = base64_encode_image(image)
+    with opened_image:
+        source_image = ImageOps.exif_transpose(opened_image)
+        source_width, source_height = source_image.size
+        model_image = resize_image_to_fit(source_image)
+        base64_image_data = base64_encode_image(model_image)
 
     prompt = prompt_template.format(
         filename=filename,
@@ -239,11 +330,32 @@ def tag_image(
     data["total_tokens"] = response.total_tokens
     data["provider_name"] = client_adapter.provider_name
     data["model"] = response.model
-    data["width"] = image.size[0]
-    data["height"] = image.size[1]
+    data["width"] = source_width
+    data["height"] = source_height
     data["vision_duration"] = vision_duration
 
     return data
+
+
+def metadata_row_needs_tagging(row: Mapping[str, Any]) -> bool:
+    """Return whether core model-calculated tag fields are all blank."""
+    return all(
+        not str(row.get(column, "")).strip()
+        for column in ("category", "genre", "clean_filename")
+    )
+
+
+def metadata_row_matches_image(row: Mapping[str, Any], image_path: Path) -> bool:
+    """Return whether a metadata row represents one image path."""
+    original_filepath = str(row.get("original_filepath", "")).strip()
+    if original_filepath:
+        original_path = Path(original_filepath)
+        candidates = {original_path.resolve()}
+        clean_filename = str(row.get("clean_filename", "")).strip()
+        if clean_filename:
+            candidates.add(original_path.with_name(clean_filename).resolve())
+        return image_path.resolve() in candidates
+    return Path(str(row.get("original_filename", ""))).name == image_path.name
 
 
 def tag_images(
@@ -269,95 +381,130 @@ def tag_images(
     if verbose >= 1:
         print(f"Using {client_adapter}")
     file_already_exists = output_path.exists()
-    mode = "a" if file_already_exists else "w"
-    columns = (
-        ensure_metadata_columns(output_path, ["quad"])
-        if quad_detector is not None
-        else csv_columns
-    )
+    required_columns = [*csv_columns]
+    if quad_detector is not None:
+        required_columns.append("quad")
+    columns = ensure_metadata_columns(output_path, required_columns)
+    if file_already_exists:
+        metadata_df = pd.read_csv(output_path, keep_default_na=False)
+    else:
+        metadata_df = pd.DataFrame(columns=columns)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        metadata_df.to_csv(output_path, index=False)
+    metadata_df = metadata_df.astype(object)
+    incomplete_indices = [
+        index
+        for index, raw_row in metadata_df.iterrows()
+        if metadata_row_needs_tagging(cast("pd.Series[Any]", raw_row))
+    ]
 
     try:
-        with output_path.open(mode, newline="", encoding="utf-8") as csv_file:
-            writer = csv.DictWriter(csv_file, fieldnames=columns)
-            if not file_already_exists:
-                writer.writeheader()
+        vision_durations = []
 
-            vision_durations = []
-
-            for index, filepath in enumerate(filepaths):
-                row_start_time = time.perf_counter()
-
-                try:
-                    row = tag_image(
-                        filepath,
-                        client_adapter,
-                        prompt_template,
-                        categories,
-                        category_descriptions,
+        for index, filepath in enumerate(filepaths):
+            image_path = Path(filepath)
+            row_index = next(
+                (
+                    candidate_index
+                    for candidate_index in incomplete_indices
+                    if metadata_row_matches_image(
+                        cast("pd.Series[Any]", metadata_df.loc[candidate_index]),
+                        image_path,
                     )
-                    duration = row.pop("vision_duration")
-                    vision_durations.append(duration)
-                    row["tags"] = ";".join(tag.lower().strip() for tag in row["tags"])
-                    if quad_detector is not None:
-                        row["quad"] = json.dumps(
-                            quad_detector(Path(filepath), client_adapter, verbose)
-                        )
-                    row.update(
-                        {
-                            "timestamp": datetime.now().isoformat(),
-                            "status": "ok",
-                            REVIEW_ID_COLUMN: new_metadata_review_id(),
-                        }
+                ),
+                None,
+            )
+            row_start_time = time.perf_counter()
+
+            try:
+                row = tag_image(
+                    filepath,
+                    client_adapter,
+                    prompt_template,
+                    categories,
+                    category_descriptions,
+                )
+                duration = row.pop("vision_duration")
+                vision_durations.append(duration)
+                row["tags"] = ";".join(tag.lower().strip() for tag in row["tags"])
+                if quad_detector is not None and (
+                    row_index is None
+                    or not str(metadata_df.at[row_index, "quad"]).strip()
+                ):
+                    row["quad"] = json.dumps(
+                        quad_detector(image_path, client_adapter, verbose)
                     )
-                    writer.writerow(row)
-                    csv_file.flush()
-
-                    if verbose == 0:
-                        print(".", end=("\n" if (index + 1) % 100 == 0 else ""))
-                    elif verbose == 1:
-                        average_durations = (
-                            vision_durations[1:]
-                            if len(vision_durations) > 2
-                            else vision_durations
-                        )
-                        average_duration = sum(average_durations) / len(
-                            average_durations
-                        )
-                        print(
-                            f"{row['timestamp']} {row['original_filename']} -> "
-                            f"{row['clean_filename']}: {row['category']} {row['genre']} {row['status']} "
-                            f"{duration:0.2f}s avg {average_duration:0.2f}s"
-                        )
-                    elif verbose >= 2:
-                        print(repr(row))
-                except KeyboardInterrupt:
-                    if verbose >= 1:
-                        print("\nInterrupted; cleaning up...")
-                    raise
-                except Exception:
-                    error_message = traceback.format_exc()
-                    duration = time.perf_counter() - row_start_time
-
-                    if verbose == 1:
-                        print("e", end=("\n" if (index + 1) % 100 == 0 else ""))
-                    elif verbose == 2:
-                        original_filename = Path(filepath).name
-                        print(
-                            f"{datetime.now().isoformat()} {original_filename} -> "
-                            f"<none> error {duration:0.2f}s"
-                        )
-                    elif verbose >= 3:
-                        print(error_message)
-
-                    writer.writerow(
-                        {
-                            "timestamp": datetime.now().isoformat(),
-                            "original_filepath": filepath,
-                            "status": "error",
-                            "description": error_message,
-                            REVIEW_ID_COLUMN: new_metadata_review_id(),
-                        }
+                row.update(
+                    {
+                        "timestamp": datetime.now().isoformat(),
+                        "status": "ok",
+                    }
+                )
+                if row_index is None:
+                    row[REVIEW_ID_COLUMN] = new_metadata_review_id()
+                    metadata_df = pd.concat(
+                        [metadata_df, pd.DataFrame([row], columns=columns)],
+                        ignore_index=True,
                     )
+                else:
+                    for column, value in row.items():
+                        metadata_df.at[row_index, column] = value
+                    incomplete_indices.remove(row_index)
+                metadata_df.to_csv(output_path, index=False)
+
+                if verbose == 0:
+                    print(".", end=("\n" if (index + 1) % 100 == 0 else ""))
+                elif verbose == 1:
+                    average_durations = (
+                        vision_durations[1:]
+                        if len(vision_durations) > 2
+                        else vision_durations
+                    )
+                    average_duration = sum(average_durations) / len(
+                        average_durations
+                    )
+                    print(
+                        f"{row['timestamp']} {row['original_filename']} -> "
+                        f"{row['clean_filename']}: {row['category']} {row['genre']} {row['status']} "
+                        f"{duration:0.2f}s avg {average_duration:0.2f}s"
+                    )
+                elif verbose >= 2:
+                    print(repr(row))
+            except KeyboardInterrupt:
+                if verbose >= 1:
+                    print("\nInterrupted; cleaning up...")
+                raise
+            except Exception:
+                error_message = traceback.format_exc()
+                duration = time.perf_counter() - row_start_time
+
+                if verbose == 1:
+                    print("e", end=("\n" if (index + 1) % 100 == 0 else ""))
+                elif verbose == 2:
+                    print(
+                        f"{datetime.now().isoformat()} {image_path.name} -> "
+                        f"<none> error {duration:0.2f}s"
+                    )
+                elif verbose >= 3:
+                    print(error_message)
+
+                error_row = {
+                    "timestamp": datetime.now().isoformat(),
+                    "original_filepath": filepath,
+                    "status": "error",
+                    "description": error_message,
+                }
+                if row_index is None:
+                    error_row[REVIEW_ID_COLUMN] = new_metadata_review_id()
+                    metadata_df = pd.concat(
+                        [metadata_df, pd.DataFrame([error_row], columns=columns)],
+                        ignore_index=True,
+                    )
+                else:
+                    for column, value in error_row.items():
+                        metadata_df.at[row_index, column] = value
+                    incomplete_indices.remove(row_index)
+                metadata_df.to_csv(output_path, index=False)
     finally:
         client_adapter.cleanup()
 
@@ -434,6 +581,8 @@ def previously_tagged_filenames(metadata_filename: Pathish) -> set[str]:
         reader = csv.DictReader(csv_file)
         for row in reader:
             if row.get("status") != "ok":
+                continue
+            if metadata_row_needs_tagging(row):
                 continue
 
             for column in ["original_filename", "clean_filename"]:

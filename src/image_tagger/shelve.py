@@ -3,11 +3,36 @@ from pathlib import Path
 from typing import Any, cast
 
 import pandas as pd
+from PIL import Image, ImageOps
 
-from .constants import REVIEW_ID_COLUMN
+from .constants import HIDDEN_COLUMN, REVIEW_ID_COLUMN
 from .stackmap import StackMap
-from .tagging import ensure_metadata_review_ids, new_metadata_review_id
+from .tagging import (
+    ensure_metadata_columns,
+    ensure_metadata_review_ids,
+    metadata_row_current_path,
+    metadata_row_preference_key,
+    new_metadata_review_id,
+)
 from .util import Pathish, display_file_operation, make_unique, quote_display_path
+
+CALCULATED_METADATA_COLUMNS: tuple[str, ...] = (
+    "category",
+    "genre",
+    "clean_filename",
+    "tags",
+    "description",
+    "quad",
+    "nsfw_score",
+)
+
+
+def metadata_row_is_entirely_uncomputed(row: dict[str, Any]) -> bool:
+    """Return whether a metadata row has no calculated image values."""
+    return all(
+        not str(row.get(column, "")).strip()
+        for column in CALCULATED_METADATA_COLUMNS
+    )
 
 
 def prune_metadata_rows(
@@ -15,8 +40,9 @@ def prune_metadata_rows(
     *,
     verbose: int = 1,
     dry_run: bool = False,
+    fix_sizes: bool = False,
 ) -> int:
-    """Remove metadata rows whose image files are no longer present."""
+    """Remove invalid/duplicate rows and optionally repair image dimensions."""
     csv_path = Path(csv_filename)
     ensure_metadata_review_ids(csv_path)
     if not csv_path.is_file():
@@ -24,6 +50,8 @@ def prune_metadata_rows(
             print(f"no metadata file: {csv_path.name}")
         return 0
 
+    if fix_sizes:
+        ensure_metadata_columns(csv_path, ["width", "height"])
     try:
         metadata_df = pd.read_csv(csv_path, keep_default_na=False)
     except pd.errors.EmptyDataError:
@@ -35,15 +63,58 @@ def prune_metadata_rows(
 
     rows_to_keep: list[dict[str, Any]] = []
     removed_count = 0
+    metadata_rows = [
+        cast("dict[str, Any]", dict(raw_item))
+        for raw_item in metadata_df.to_dict("records")
+    ]
+    preferred_by_path: dict[Path, tuple[int, dict[str, Any]]] = {}
+    duplicate_positions: set[int] = set()
+    for position, item in enumerate(metadata_rows):
+        current_path = metadata_row_current_path(item)
+        if current_path is None:
+            continue
+        previous = preferred_by_path.get(current_path)
+        if previous is None:
+            preferred_by_path[current_path] = (position, item)
+            continue
+        if metadata_row_preference_key(item, position) > metadata_row_preference_key(
+            previous[1],
+            previous[0],
+        ):
+            duplicate_positions.add(previous[0])
+            preferred_by_path[current_path] = (position, item)
+        else:
+            duplicate_positions.add(position)
 
-    for raw_item in metadata_df.to_dict("records"):
-        item = cast("dict[str, Any]", dict(raw_item))
+    for position, item in enumerate(metadata_rows):
+        if position in duplicate_positions:
+            if verbose >= 2:
+                print(
+                    "removing duplicate row: "
+                    f"{str(item.get('original_filepath', '')).strip()}"
+                )
+            removed_count += 1
+            continue
+        if metadata_row_is_entirely_uncomputed(item):
+            if verbose >= 2:
+                print(
+                    "removing uncomputed row: "
+                    f"{str(item.get('original_filepath', '')).strip()}"
+                )
+            removed_count += 1
+            continue
         original_path = str(item.get("original_filepath", "")).strip()
         clean_filename = str(item.get("clean_filename", "")).strip()
         candidate_paths = [Path(original_path)] if original_path else []
         if original_path and clean_filename:
             candidate_paths.append(Path(original_path).with_name(clean_filename))
-        if any(path.is_file() for path in candidate_paths):
+        image_path = next((path for path in candidate_paths if path.is_file()), None)
+        if image_path is not None:
+            if fix_sizes:
+                with Image.open(image_path) as image:
+                    width, height = ImageOps.exif_transpose(image).size
+                item["width"] = width
+                item["height"] = height
             rows_to_keep.append(item)
             continue
         if verbose >= 2:
@@ -156,8 +227,9 @@ def append_shelved_metadata(
     ensure_metadata_review_ids(target_metadata_path)
     if not target_metadata_path.is_file():
         return
+    ensure_metadata_columns(target_metadata_path, [HIDDEN_COLUMN])
 
-    target_metadata_df = pd.read_csv(target_metadata_path)
+    target_metadata_df = pd.read_csv(target_metadata_path, keep_default_na=False)
     target_filenames = set()
     for column in ["original_filename", "clean_filename"]:
         if column in target_metadata_df:

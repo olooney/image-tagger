@@ -14,7 +14,12 @@ from .constants import (
     GALLERY_NAME,
     IMAGE_EXTENSIONS,
 )
-from .tagging import find_images
+from .tagging import (
+    find_images,
+    is_hidden_metadata_value,
+    metadata_row_current_path,
+    metadata_row_preference_key,
+)
 from .util import Pathish, quote_display_path
 from .wall import (
     format_wall_layout_summary,
@@ -118,6 +123,27 @@ def _format_report_paths(directory_path: Path, paths: list[Path]) -> list[str]:
     ]
 
 
+def _format_size_mismatches(
+    directory_path: Path,
+    mismatches: list[tuple[Path, tuple[int, int] | None, tuple[int, int]]],
+) -> list[str]:
+    """Format metadata and actual image dimensions for mismatched paths."""
+    items = [
+        (
+            quote_display_path(path.relative_to(directory_path)),
+            f"{saved[0]}x{saved[1]}" if saved is not None else "missing",
+            f"{actual[0]}x{actual[1]}",
+        )
+        for path, saved, actual in mismatches
+    ]
+    path_width = max(len(path) for path, _, _ in items)
+    saved_width = max(len(saved) for _, saved, _ in items)
+    return [
+        f"    {path:<{path_width}}     {saved:>{saved_width}}     {actual}"
+        for path, saved, actual in items
+    ]
+
+
 def gallery_is_out_of_date(directory_path: Path, image_paths: list[Path]) -> bool:
     """Return whether the gallery index predates the newest image."""
     gallery_path = directory_path / GALLERY_NAME
@@ -144,24 +170,79 @@ def report_images(
         for path in directory_path.rglob("*")
         if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS
     )
-    dimensions_by_path = image_display_dimensions(image_paths)
-    aspect_ratios = {
-        path: width / height
-        for path, (width, height) in dimensions_by_path.items()
-        if height > 0
-    }
-    _, double_wide_paths = infer_wall_layout(aspect_ratios)
-    wall_layout_summary = format_wall_layout_summary(
-        len(image_paths),
-        len(double_wide_paths),
-    )
-    metadata_by_path: dict[Path, dict[str, str]] = {}
+    metadata_candidates_by_path: dict[Path, list[tuple[int, dict[str, str]]]] = {}
+    metadata_rows: list[tuple[int, dict[str, str]]] = []
     metadata_path = Path(metadata_filename)
     if metadata_path.is_file():
         with metadata_path.open(newline="", encoding="utf-8") as metadata_file:
-            for row in csv.DictReader(metadata_file):
+            for position, row in enumerate(csv.DictReader(metadata_file)):
+                metadata_rows.append((position, row))
                 for path in _metadata_paths(row):
-                    metadata_by_path[path.resolve()] = row
+                    metadata_candidates_by_path.setdefault(path.resolve(), []).append(
+                        (position, row)
+                    )
+    metadata_by_path = {
+        path: max(
+            candidates,
+            key=lambda candidate: metadata_row_preference_key(
+                candidate[1],
+                candidate[0],
+            ),
+        )[1]
+        for path, candidates in metadata_candidates_by_path.items()
+    }
+    image_paths_by_resolved = {path.resolve(): path for path in image_paths}
+    metadata_rows_by_current_path: dict[Path, list[dict[str, str]]] = {}
+    for _, row in metadata_rows:
+        current_path = metadata_row_current_path(row)
+        if current_path in image_paths_by_resolved:
+            metadata_rows_by_current_path.setdefault(current_path, []).append(row)
+    duplicate_metadata_paths = sorted(
+        image_paths_by_resolved[path]
+        for path, rows in metadata_rows_by_current_path.items()
+        if len(rows) > 1
+    )
+    duplicate_metadata_row_count = sum(
+        len(rows) - 1
+        for rows in metadata_rows_by_current_path.values()
+        if len(rows) > 1
+    )
+    hidden_image_paths = {
+        path
+        for path in image_paths
+        if is_hidden_metadata_value(
+            metadata_by_path.get(path.resolve(), {}).get("hidden", "")
+        )
+    }
+    visible_image_paths = [
+        path for path in image_paths if path not in hidden_image_paths
+    ]
+    dimensions_by_path = image_display_dimensions(image_paths)
+    size_mismatches: list[tuple[Path, tuple[int, int] | None, tuple[int, int]]] = []
+    for path in image_paths:
+        row = metadata_by_path.get(path.resolve())
+        if row is None:
+            continue
+        try:
+            saved_dimensions = (
+                int(float(row.get("width", ""))),
+                int(float(row.get("height", ""))),
+            )
+        except (TypeError, ValueError):
+            saved_dimensions = None
+        actual_dimensions = dimensions_by_path[path]
+        if saved_dimensions != actual_dimensions:
+            size_mismatches.append((path, saved_dimensions, actual_dimensions))
+    aspect_ratios = {
+        path: width / height
+        for path, (width, height) in dimensions_by_path.items()
+        if path in visible_image_paths and height > 0
+    }
+    _, double_wide_paths = infer_wall_layout(aspect_ratios)
+    wall_layout_summary = format_wall_layout_summary(
+        len(visible_image_paths),
+        len(double_wide_paths),
+    )
 
     extension_counts = Counter(path.suffix.lower() for path in image_paths)
     category_counts: Counter[str] = Counter()
@@ -219,7 +300,12 @@ def report_images(
     }
 
     sections = [
-        [f"Number of images: {len(image_paths)}", wall_layout_summary],
+        [
+            f"Number of images: {len(image_paths)}",
+            f"Number of visible images: {len(visible_image_paths)}",
+            f"Number of hidden images: {len(hidden_image_paths)}",
+            wall_layout_summary,
+        ],
         _format_report_counts("Extensions", extension_counts),
         _format_report_counts("Categories", category_counts),
         _format_report_counts("Genres", genre_counts),
@@ -233,6 +319,22 @@ def report_images(
         if verbose >= 2:
             outstanding_checks.extend(
                 _format_report_paths(directory_path, missing_metadata_paths)
+            )
+    if duplicate_metadata_row_count:
+        outstanding_checks.append(
+            f"Number of duplicate metadata rows: {duplicate_metadata_row_count}"
+        )
+        if verbose >= 2:
+            outstanding_checks.extend(
+                _format_report_paths(directory_path, duplicate_metadata_paths)
+            )
+    if size_mismatches:
+        outstanding_checks.append(
+            f"Number of metadata size mismatches: {len(size_mismatches)}"
+        )
+        if verbose >= 2:
+            outstanding_checks.extend(
+                _format_size_mismatches(directory_path, size_mismatches)
             )
     if unreviewed_paths:
         outstanding_checks.append(

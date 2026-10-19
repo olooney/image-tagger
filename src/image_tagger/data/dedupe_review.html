@@ -53,6 +53,7 @@
                                 <div class="unavailable">Thumbnail unavailable</div>
                             {% endif %}
                             <figcaption class="path mt-2">{{ entry.left_path.name }}</figcaption>
+                            <span class="badge {% if entry.left_hidden %}badge-warning{% else %}badge-secondary{% endif %}">{% if entry.left_hidden %}Hidden{% else %}Visible{% endif %}</span>
                         </figure>
                     </section>
                     <section class="col-md-3 mb-3" aria-label="Right image">
@@ -63,6 +64,7 @@
                                 <div class="unavailable">Thumbnail unavailable</div>
                             {% endif %}
                             <figcaption class="path mt-2">{{ entry.right_path.name }}</figcaption>
+                            <span class="badge {% if entry.right_hidden %}badge-warning{% else %}badge-secondary{% endif %}">{% if entry.right_hidden %}Hidden{% else %}Visible{% endif %}</span>
                         </figure>
                     </section>
                     <section class="col-md-6">

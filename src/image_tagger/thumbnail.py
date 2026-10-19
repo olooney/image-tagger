@@ -15,6 +15,7 @@ from .constants import (
     IMAGE_EXTENSIONS,
     METADATA_FILENAME,
 )
+from .tagging import hidden_metadata_paths
 from .util import Pathish, display_file_operation, display_path
 from .wall import image_aspect_ratios, infer_wall_layout
 
@@ -124,6 +125,7 @@ def _translate_thumbnail_metadata(
             return
         rows = list(reader)
 
+    translated_rows: list[dict[str, str]] = []
     for row in rows:
         original_filepath = row.get("original_filepath", "").strip()
         if not original_filepath:
@@ -146,11 +148,12 @@ def _translate_thumbnail_metadata(
         row["original_filepath"] = os.fspath(target.resolve())
         if "original_filename" in row:
             row["original_filename"] = target.name
+        translated_rows.append(row)
 
     with destination_path.open("w", newline="", encoding="utf-8") as destination_file:
         writer = csv.DictWriter(destination_file, fieldnames=reader.fieldnames)
         writer.writeheader()
-        writer.writerows(rows)
+        writer.writerows(translated_rows)
 
 
 def _translate_thumbnail_cache(
@@ -213,8 +216,12 @@ def create_thumbnails(
         raise ValueError("Thumbnail destination must not be inside the source directory.")
 
     source_paths = [path for path in source.rglob("*") if path.is_file()]
+    hidden_paths = hidden_metadata_paths(source / METADATA_FILENAME)
     image_paths = [
-        path for path in source_paths if path.suffix.lower() in IMAGE_EXTENSIONS
+        path
+        for path in source_paths
+        if path.suffix.lower() in IMAGE_EXTENSIONS
+        and path.resolve() not in hidden_paths
     ]
     destination_paths_by_source = {
         image_path.resolve(): destination / image_path.relative_to(source)
@@ -270,6 +277,8 @@ def create_thumbnails(
             suffix = source_path.suffix.lower()
 
             if suffix in IMAGE_EXTENSIONS:
+                if source_path.resolve() in hidden_paths:
+                    continue
                 if source_path in newer_thumbnail_paths:
                     _display_skip(
                         source_path,

@@ -26,7 +26,9 @@ from .constants import (
     DEDUPE_REVIEW_FILENAME,
     DEFAULT_AUTOMATIC_THRESHOLD,
     DEFAULT_LLM_THRESHOLD,
+    METADATA_FILENAME,
 )
+from .tagging import hidden_metadata_paths, set_metadata_path_hidden
 from .util import Pathish, display_file_operation, quote_display_path
 from .vision import VisionModelProvider
 
@@ -45,12 +47,15 @@ class DedupeReviewEntry:
     action: str
     duplicate_side: Literal["left", "right"]
     is_removal: bool = False
+    left_hidden: bool = False
+    right_hidden: bool = False
 
 
 def _dedupe_review_entry(
     match: ImageDuplicateMatch,
     *,
     action: str,
+    hidden_paths: set[Path] | None = None,
 ) -> DedupeReviewEntry:
     """Capture report thumbnails before a duplicate can be removed."""
     left_path = match.presented_left_path or match.left_path
@@ -58,6 +63,7 @@ def _dedupe_review_entry(
     duplicate_side: Literal["left", "right"] = (
         "left" if match.right_path == left_path else "right"
     )
+    hidden_paths = hidden_paths or set()
     return DedupeReviewEntry(
         left_path=left_path,
         right_path=right_path,
@@ -68,6 +74,8 @@ def _dedupe_review_entry(
         judgement_text=match.judgement_text,
         action=action,
         duplicate_side=duplicate_side,
+        left_hidden=left_path.resolve() in hidden_paths,
+        right_hidden=right_path.resolve() in hidden_paths,
     )
 
 
@@ -130,6 +138,7 @@ def dedupe_images(
     dry_run: bool = False,
     provider: VisionModelProvider = VisionModelProvider.OPENAI,
     batch_size: int = 32,
+    metadata_filename: Pathish | None = None,
 ) -> list[ImageDuplicateMatch]:
     """Send duplicate images from a directory to the recycle bin."""
     if find_images_func is None:
@@ -144,6 +153,12 @@ def dedupe_images(
         send2trash_func = send2trash
 
     directory_path = Path(directory)
+    metadata_path = (
+        Path(metadata_filename)
+        if metadata_filename is not None
+        else directory_path / METADATA_FILENAME
+    )
+    hidden_paths = hidden_metadata_paths(metadata_path)
     image_paths = sorted(find_images_func(directory_path))
     if verbose == 1:
         print(f"working in {quote_display_path(directory_path)}")
@@ -192,6 +207,7 @@ def dedupe_images(
         _dedupe_review_entry(
             match,
             action="Kept both",
+            hidden_paths=hidden_paths,
         )
         for match in rejected_llm_matches
     ]
@@ -200,7 +216,11 @@ def dedupe_images(
         kept = match.left_path
         if duplicate in removed_paths or kept in removed_paths:
             continue
-        review_entry = _dedupe_review_entry(match, action="")
+        review_entry = _dedupe_review_entry(
+            match,
+            action="",
+            hidden_paths=hidden_paths,
+        )
         action = _duplicate_removal_action(
             review_entry.duplicate_side,
             dry_run=dry_run,
@@ -223,6 +243,11 @@ def dedupe_images(
                     send2trash_func(duplicate)
                 except TrashPermissionError:
                     duplicate.unlink()
+                if (
+                    kept.resolve() in hidden_paths
+                    or duplicate.resolve() in hidden_paths
+                ):
+                    set_metadata_path_hidden(metadata_path, kept)
             removed_paths.add(duplicate)
             removed = not dry_run
             if verbose >= 1:

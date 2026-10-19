@@ -1,4 +1,57 @@
-﻿const updateReviewState = () => {
+﻿const medianAspectRatio = (aspectRatios) => {
+    if (!aspectRatios.length) return 1;
+    const sorted = [...aspectRatios].sort((left, right) => left - right);
+    const midpoint = Math.floor(sorted.length / 2);
+    if (sorted.length % 2) return sorted[midpoint];
+    return (sorted[midpoint - 1] + sorted[midpoint]) / 2;
+};
+
+const inferReviewWallLayout = (aspectRatios, threshold, maxPasses) => {
+    let cellAspectRatio = medianAspectRatio(aspectRatios);
+    for (let pass = 0; pass < maxPasses; pass += 1) {
+        const adjusted = aspectRatios.map((aspectRatio) => (
+            aspectRatio > threshold * cellAspectRatio ? aspectRatio / 2 : aspectRatio
+        ));
+        const nextCellAspectRatio = medianAspectRatio(adjusted);
+        if (nextCellAspectRatio === cellAspectRatio) break;
+        cellAspectRatio = nextCellAspectRatio;
+    }
+    return aspectRatios.filter(
+        (aspectRatio) => aspectRatio > threshold * cellAspectRatio,
+    ).length;
+};
+
+const updateReviewLayoutSummary = () => {
+    const summary = document.querySelector('#review-layout-summary');
+    if (!summary) return;
+    const cards = Array.from(document.querySelectorAll('#review-list .gallery-image'));
+    const visibleCards = cards.filter((card) => !card.classList.contains('hidden-image'));
+    const aspectRatios = visibleCards.flatMap((card) => {
+        const width = Number.parseFloat(card.dataset.metadataWidth);
+        const height = Number.parseFloat(card.dataset.metadataHeight);
+        return Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0
+            ? [width / height]
+            : [];
+    });
+    const threshold = Number.parseFloat(summary.dataset.doubleWideThreshold) || 1.7;
+    const maxPasses = Number.parseInt(summary.dataset.layoutMaxPasses, 10) || 3;
+    const doubleWideCount = inferReviewWallLayout(aspectRatios, threshold, maxPasses);
+    const imageCount = visibleCards.length;
+    const cellCount = imageCount + doubleWideCount;
+    let divisorCount = 1;
+    for (let divisor = 2; divisor <= 20; divisor += 1) {
+        if (cellCount % divisor === 0) divisorCount += 1;
+    }
+    const divisibilityPercentage = 100 * divisorCount / 20;
+    summary.querySelector('[data-layout-total-count]').textContent = cards.length;
+    summary.querySelector('[data-layout-hidden-count]').textContent = cards.length - imageCount;
+    summary.querySelector('[data-layout-visible-count]').textContent = imageCount;
+    summary.querySelector('[data-layout-double-wide-count]').textContent = doubleWideCount;
+    summary.querySelector('[data-layout-cell-count]').textContent = cellCount;
+    summary.querySelector('[data-layout-divisibility]').textContent = divisibilityPercentage;
+};
+
+const updateReviewState = () => {
     const hasImages = document.querySelectorAll('#review-list .gallery-image').length > 0;
     const emptyMessage = document.querySelector('#empty-review-message');
     const shelveControls = document.querySelector('#shelve-controls');
@@ -8,6 +61,7 @@
     if (shelveControls) {
         shelveControls.hidden = hasImages;
     }
+    updateReviewLayoutSummary();
 };
 
 const markDirty = (event) => {
@@ -634,8 +688,11 @@ const cropEditor = (() => {
             cardImage.src = `${result.image_src}?v=${Date.now()}`;
             card.dataset.imageWidth = result.width;
             card.dataset.imageHeight = result.height;
+            card.dataset.metadataWidth = result.width;
+            card.dataset.metadataHeight = result.height;
             card.dataset.imageQuad = JSON.stringify([[0, 0], [1, 0], [1, 1], [0, 1]]);
             card.querySelector('.image-dimensions').innerHTML = `<span${result.width > 2000 ? ' class="filename-mismatch"' : ''}>${result.width}</span>x<span${result.height > 2000 ? ' class="filename-mismatch"' : ''}>${result.height}</span>`;
+            updateReviewState();
             close();
         } catch (error) {
             errorBox().textContent = error.message;
@@ -786,7 +843,7 @@ document.addEventListener('DOMContentLoaded', () => {
     updateReviewState();
     cropEditor.initialize();
 });
-document.addEventListener('htmx:afterSwap', updateReviewState);
+document.addEventListener('htmx:afterSettle', updateReviewState);
 document.addEventListener('htmx:responseError', (event) => {
     if (event.detail.requestConfig.path.startsWith('/row/')) {
         const message = event.detail.xhr.responseText.trim() || 'Could not save changes.';

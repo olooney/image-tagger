@@ -244,6 +244,7 @@ def dedupe(args: argparse.Namespace) -> None:
         dry_run=args.dry_run,
         provider=args.provider,
         filename_glob=args.filename,
+        metadata_filename=args.metadata_filename,
     )
     review_filename = args.directory / DEDUPE_REVIEW_FILENAME
     if args.preview and review_filename.is_file():
@@ -269,6 +270,7 @@ def prune(args: argparse.Namespace) -> None:
         args.metadata_filename,
         verbose=args.verbose,
         dry_run=args.dry_run,
+        fix_sizes=args.fix_sizes,
     )
     if not args.dry_run:
         prune_embedding_cache(args.directory / DEDUPE_EMBEDDINGS_FILENAME)
@@ -327,6 +329,8 @@ def gallery(args: argparse.Namespace) -> None:
         args.metadata_filename,
         output_filename,
         verbose=args.verbose,
+        include_hidden=args.include_hidden,
+        only_hidden=args.only_hidden,
     )
     if args.preview:
         preview(output_filename)
@@ -346,6 +350,8 @@ def wall(args: argparse.Namespace) -> None:
         divisible_zoom=args.divisible_zoom,
         verbose=args.verbose,
         dry_run=args.dry_run,
+        include_hidden=args.include_hidden,
+        only_hidden=args.only_hidden,
     )
     if args.preview and not args.dry_run:
         preview(output_filename)
@@ -489,6 +495,21 @@ def add_nsfw_review_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def add_hidden_visibility_args(parser: argparse.ArgumentParser) -> None:
+    """Add mutually exclusive hidden-image preview options."""
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--include-hidden",
+        action="store_true",
+        help="Include hidden images with visible images.",
+    )
+    group.add_argument(
+        "--only-hidden",
+        action="store_true",
+        help="Include only hidden images.",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the CLI parser."""
     parser = argparse.ArgumentParser(description="Image tagger upload workflow tools.")
@@ -624,6 +645,11 @@ def build_parser() -> argparse.ArgumentParser:
         "prune", help="Remove metadata rows whose image files are missing."
     )
     add_common_upload_args(prune_parser)
+    prune_parser.add_argument(
+        "--fix-sizes",
+        action="store_true",
+        help="Open retained images and repair metadata width and height values.",
+    )
     prune_parser.set_defaults(func=prune)
 
     rename_parser = subparsers.add_parser(
@@ -652,6 +678,7 @@ def build_parser() -> argparse.ArgumentParser:
     gallery_parser.add_argument(
         "--preview", action=argparse.BooleanOptionalAction, default=True
     )
+    add_hidden_visibility_args(gallery_parser)
     gallery_parser.set_defaults(func=gallery)
 
     review_parser = subparsers.add_parser(
@@ -712,6 +739,7 @@ def build_parser() -> argparse.ArgumentParser:
     wall_parser.add_argument(
         "--preview", action=argparse.BooleanOptionalAction, default=True
     )
+    add_hidden_visibility_args(wall_parser)
     wall_parser.set_defaults(func=wall)
 
     report_parser = subparsers.add_parser(

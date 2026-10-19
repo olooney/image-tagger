@@ -27,7 +27,13 @@ from pydantic import BaseModel, Field
 from send2trash import send2trash
 
 from . import transform
-from .constants import REVIEW_ID_COLUMN, WELCOME_EXTENSIONS
+from .constants import (
+    HIDDEN_COLUMN,
+    REVIEW_ID_COLUMN,
+    WALL_DOUBLE_WIDE_THRESHOLD,
+    WALL_LAYOUT_MAX_PASSES,
+    WELCOME_EXTENSIONS,
+)
 from .shelve import shelve_images
 from .stackmap import StackMap
 from .tagging import (
@@ -35,6 +41,7 @@ from .tagging import (
     ensure_metadata_columns,
     ensure_metadata_review_ids,
     find_images,
+    is_hidden_metadata_value,
     new_metadata_review_id,
 )
 from .util import Pathish, make_unique
@@ -385,6 +392,7 @@ def review_items(metadata_path: Path) -> list[dict[str, Any]]:
         )
         item["current_filename"] = image_path.name
         item["clean_filename"] = str(item.get("clean_filename", ""))
+        item[HIDDEN_COLUMN] = is_hidden_metadata_value(item.get(HIDDEN_COLUMN, ""))
         item["quad"] = str(item.get("quad", "")).strip()
         item["nsfw_percentage"] = None
         item["nsfw_highlight"] = False
@@ -408,8 +416,20 @@ def review_items(metadata_path: Path) -> list[dict[str, Any]]:
                 "nsfw_highlight_threshold",
                 0.2,
             )
-        with Image.open(image_path) as source_image:
-            item["display_width"], item["display_height"] = source_image.size
+        try:
+            metadata_width = int(float(item.get("width", "")))
+            metadata_height = int(float(item.get("height", "")))
+        except (TypeError, ValueError):
+            metadata_width = 0
+            metadata_height = 0
+        if metadata_width > 0 and metadata_height > 0:
+            item["display_width"] = metadata_width
+            item["display_height"] = metadata_height
+        else:
+            with Image.open(image_path) as source_image:
+                item["display_width"], item["display_height"] = source_image.size
+        item["metadata_width"] = str(item.get("width", "")).strip()
+        item["metadata_height"] = str(item.get("height", "")).strip()
         item["tags_text"] = "\n".join(
             tag.strip()
             for tag in re.split(r"[;\r\n]+", str(item.get("tags", "")))
@@ -467,8 +487,11 @@ def write_metadata_row(
         "tags",
         "description",
         "quad",
+        "width",
+        "height",
     }
     metadata_df = pd.read_csv(metadata_path, keep_default_na=False)
+    metadata_df = metadata_df.astype(object)
     row_index = metadata_row_index(metadata_df, row_id)
 
     if "clean_filename" in updates:
@@ -512,6 +535,32 @@ def delete_metadata_row_image(metadata_path: Path, row_id: str) -> None:
     if image_path is not None:
         image_path.unlink()
     metadata_df.at[row_index, "status"] = "deleted"
+
+    backup_path = metadata_path.with_suffix(f"{metadata_path.suffix}.bak")
+    shutil.copy2(metadata_path, backup_path)
+    for attempt in range(5):
+        try:
+            metadata_df.to_csv(metadata_path, index=False)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.25)
+
+
+def toggle_metadata_row_hidden(metadata_path: Path, row_id: str) -> None:
+    """Toggle and persist the hidden status for one review row."""
+    ensure_metadata_review_ids(metadata_path)
+    ensure_metadata_columns(metadata_path, [HIDDEN_COLUMN])
+    if not metadata_path.is_file():
+        raise ValueError(f"Metadata file not found: {metadata_path}")
+
+    metadata_df = pd.read_csv(metadata_path, keep_default_na=False)
+    row_index = metadata_row_index(metadata_df, row_id)
+    metadata_df[HIDDEN_COLUMN] = metadata_df[HIDDEN_COLUMN].astype(object)
+    metadata_df.at[row_index, HIDDEN_COLUMN] = str(
+        not is_hidden_metadata_value(metadata_df.at[row_index, HIDDEN_COLUMN])
+    )
 
     backup_path = metadata_path.with_suffix(f"{metadata_path.suffix}.bak")
     shutil.copy2(metadata_path, backup_path)
@@ -603,6 +652,8 @@ async def home() -> str:
         categories=categories,
         genres=genres,
         metadata_filename=metadata_path,
+        wall_double_wide_threshold=WALL_DOUBLE_WIDE_THRESHOLD,
+        wall_layout_max_passes=WALL_LAYOUT_MAX_PASSES,
     )
 
 
@@ -650,6 +701,29 @@ async def delete_row(row_id: str) -> str:
     )
 
 
+@app.post("/row/{row_id}/hidden", response_class=HTMLResponse)
+async def toggle_hidden(row_id: str) -> Any:
+    """Toggle one image's hidden status and return its refreshed card."""
+    metadata_path = review_metadata_path()
+    try:
+        toggle_metadata_row_hidden(metadata_path, row_id)
+        item = next(
+            item for item in review_items(metadata_path) if item["row_id"] == row_id
+        )
+        return render_card(
+            item,
+            review_category_options(),
+            review_genre_options(metadata_path),
+            saved=True,
+        )
+    except Exception as error:
+        LOGGER.exception("Failed to toggle hidden status for review row %s.", row_id)
+        return PlainTextResponse(
+            f"Could not toggle hidden status: {error}",
+            status_code=500,
+        )
+
+
 @app.get("/row/{row_id}/clip")
 async def clip_details(
     row_id: str,
@@ -688,10 +762,18 @@ async def clip_row(row_id: str, request: ClipRequest) -> dict[str, str | int]:
         metadata_path = review_metadata_path()
         image_path = review_row_image_path(metadata_path, row_id)
         apply_clip(image_path, request)
-        write_metadata_row(metadata_path, row_id, {"quad": FULL_QUAD})
         relative_path = os.path.relpath(image_path, metadata_path.parent)
         with Image.open(image_path) as clipped_image:
             width, height = clipped_image.size
+        write_metadata_row(
+            metadata_path,
+            row_id,
+            {
+                "quad": FULL_QUAD,
+                "width": str(width),
+                "height": str(height),
+            },
+        )
         return {
             "image_src": f"/images/{quote(Path(relative_path).as_posix())}",
             "width": width,

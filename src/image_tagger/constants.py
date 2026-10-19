@@ -106,6 +106,7 @@ WALL_DOUBLE_WIDE_THRESHOLD: float = 1.7
 WALL_LAYOUT_MAX_PASSES: int = 3
 
 REVIEW_ID_COLUMN: str = "_review_id"
+HIDDEN_COLUMN: str = "hidden"
 
 CSV_COLUMNS: list[str] = [
     "timestamp",
@@ -124,6 +125,7 @@ CSV_COLUMNS: list[str] = [
     "filename_already_makes_sense",
     "tags",
     "description",
+    HIDDEN_COLUMN,
     REVIEW_ID_COLUMN,
 ]
 

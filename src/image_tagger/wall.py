@@ -24,6 +24,7 @@ from .constants import (
     WALL_TITLE_TEMPLATE,
 )
 from .grid import arrange_clip_grid
+from .tagging import hidden_metadata_paths
 from .util import Pathish, quote_display_path
 
 
@@ -298,8 +299,12 @@ def generate_wall(
     divisible_zoom: bool = False,
     verbose: int = 1,
     dry_run: bool = False,
+    include_hidden: bool = False,
+    only_hidden: bool = False,
 ) -> Path:
     """Generate a static image wall HTML file."""
+    if include_hidden and only_hidden:
+        raise ValueError("include_hidden and only_hidden are mutually exclusive")
     if find_images_func is None:
         from .tagging import find_images
 
@@ -312,6 +317,15 @@ def generate_wall(
         else directory_path / "index.html"
     )
     filepaths = find_images_func(directory_path)
+    hidden_paths = hidden_metadata_paths(metadata_filename)
+    if only_hidden:
+        filepaths = [
+            filepath for filepath in filepaths if filepath.resolve() in hidden_paths
+        ]
+    elif not include_hidden:
+        filepaths = [
+            filepath for filepath in filepaths if filepath.resolve() not in hidden_paths
+        ]
     if order == "name":
         filepaths.sort(key=lambda filepath: filepath.name.casefold())
     elif order == "date":

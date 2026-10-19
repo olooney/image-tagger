@@ -7,6 +7,7 @@ from typing import Any, cast
 import jinja2
 import pandas as pd
 
+from .tagging import is_hidden_metadata_value
 from .util import Pathish
 
 
@@ -14,8 +15,13 @@ def generate_gallery(
     csv_filename: Pathish,
     output_filename: Pathish,
     verbose: int = 1,
+    *,
+    include_hidden: bool = False,
+    only_hidden: bool = False,
 ) -> None:
     """Generate a static gallery HTML file."""
+    if include_hidden and only_hidden:
+        raise ValueError("include_hidden and only_hidden are mutually exclusive")
     csv_path = Path(csv_filename)
     output_path = Path(output_filename)
     metadata_df = pd.read_csv(csv_path)
@@ -23,6 +29,11 @@ def generate_gallery(
     items: list[dict[str, Any]] = []
     for raw_item in metadata_df.to_dict("records"):
         item = cast("dict[str, Any]", raw_item)
+        hidden = is_hidden_metadata_value(item.get("hidden", ""))
+        if (only_hidden and not hidden) or (
+            not include_hidden and not only_hidden and hidden
+        ):
+            continue
         original_path = Path(item["original_filepath"])
         clean_filename = item.get("clean_filename", "")
         clean_path = (

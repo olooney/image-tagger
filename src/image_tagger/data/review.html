@@ -26,6 +26,25 @@
         .image-dimensions { flex: none; font-weight: normal; }
         .nsfw-score { margin-left: auto; white-space: nowrap; }
         .crop-trigger { cursor: pointer; }
+        .hidden-image {
+            background-color: #fff0f2;
+            outline: 2px solid #c96b78;
+        }
+        .hidden-image img { opacity: 1; }
+        .hidden-image .form-control { background-color: #fff8f9; }
+        .hidden-status { align-self: center; font-size: 0.9rem; }
+        .review-layout-summary {
+            position: fixed;
+            z-index: 1040;
+            top: 1rem;
+            right: 2rem;
+            max-width: min(28rem, calc(100vw - 2rem));
+            color: #000;
+            text-align: right;
+            font-variant-numeric: tabular-nums;
+            pointer-events: none;
+        }
+        .review-layout-summary span { display: block; font-size: 0.9rem; line-height: 1.3; white-space: nowrap; }
         .review-actions {
             display: flex;
             flex-wrap: wrap;
@@ -159,6 +178,13 @@
     </script>
 </head>
 <body>
+    <aside id="review-layout-summary" class="review-layout-summary" aria-live="polite" data-double-wide-threshold="{{ wall_double_wide_threshold }}" data-layout-max-passes="{{ wall_layout_max_passes }}">
+        <span><strong data-layout-total-count>0</strong> images -</span>
+        <span><strong data-layout-hidden-count>0</strong> hidden =</span>
+        <span><strong data-layout-visible-count>0</strong> visible +</span>
+        <span><strong data-layout-double-wide-count>0</strong> double-wide =</span>
+        <span><strong data-layout-cell-count>0</strong> cells (<strong data-layout-divisibility>100</strong>%)</span>
+    </aside>
     <header class="py-3" style="background-color: #800000; font-family: Garamond, 'Times New Roman', serif;">
         <div class="container">
             <h1 class="text-left">

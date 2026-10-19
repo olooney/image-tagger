@@ -1239,6 +1239,8 @@ def test_report_cli_summarizes_images_metadata_and_dedupe_status(
     assert "4 images + 1 double-wide = 5 (10.0%)" in output
     assert (
         "Number of images: 4\n"
+        "Number of visible images: 4\n"
+        "Number of hidden images: 0\n"
         "4 images + 1 double-wide = 5 (10.0%)\n\n"
         "Extensions:\n    .jpg     3\n    .png     1" in output
     )
@@ -1307,6 +1309,93 @@ def test_report_opens_each_image_once(
     report_images(tmp_path, tmp_path / "image_metadata.csv")
 
     assert open_counts == {path: 1 for path in image_paths}
+
+
+def test_report_counts_hidden_images_and_visible_wall_cells(tmp_path: Path) -> None:
+    """Report hidden totals while excluding them from wall layout counts."""
+    visible_path = tmp_path / "visible.jpg"
+    hidden_path = tmp_path / "hidden.jpg"
+    Image.new("RGB", (10, 10)).save(visible_path)
+    Image.new("RGB", (30, 10)).save(hidden_path)
+    metadata_filename = tmp_path / "image_metadata.csv"
+    with metadata_filename.open("w", newline="", encoding="utf-8") as metadata_file:
+        writer = csv.DictWriter(metadata_file, fieldnames=csv_columns)
+        writer.writeheader()
+        writer.writerows(
+            [
+                {
+                    "status": "ok",
+                    "original_filepath": str(visible_path),
+                    "original_filename": visible_path.name,
+                },
+                {
+                    "status": "ok",
+                    "original_filepath": str(hidden_path),
+                    "original_filename": hidden_path.name,
+                    "hidden": "True",
+                },
+            ]
+        )
+
+    output = report_images(tmp_path, metadata_filename)
+
+    assert "Number of images: 2" in output
+    assert "Number of visible images: 1" in output
+    assert "Number of hidden images: 1" in output
+    assert "1 images + 0 double-wide = 1 (5.0%)" in output
+
+
+def test_report_flags_duplicate_metadata_rows_and_size_mismatches(
+    tmp_path: Path,
+) -> None:
+    """Report duplicate rows and metadata dimensions that differ from images."""
+    first_path = tmp_path / "first.jpg"
+    second_path = tmp_path / "second.jpg"
+    Image.new("RGB", (20, 10)).save(first_path)
+    Image.new("RGB", (10, 30)).save(second_path)
+    metadata_filename = tmp_path / "image_metadata.csv"
+    with metadata_filename.open("w", newline="", encoding="utf-8") as metadata_file:
+        writer = csv.DictWriter(metadata_file, fieldnames=csv_columns)
+        writer.writeheader()
+        writer.writerows(
+            [
+                {
+                    "timestamp": "2026-01-01T00:00:00",
+                    "status": "ok",
+                    "original_filepath": first_path,
+                    "original_filename": first_path.name,
+                    "width": "20",
+                    "height": "10",
+                    "category": "books",
+                    "description": "More complete row.",
+                },
+                {
+                    "timestamp": "2026-02-01T00:00:00",
+                    "status": "ok",
+                    "original_filepath": first_path,
+                    "original_filename": first_path.name,
+                    "width": "999",
+                    "height": "999",
+                    "category": "books",
+                },
+                {
+                    "timestamp": "2026-01-01T00:00:00",
+                    "status": "ok",
+                    "original_filepath": second_path,
+                    "original_filename": second_path.name,
+                    "width": "10",
+                    "height": "10",
+                    "category": "books",
+                },
+            ]
+        )
+
+    output = report_images(tmp_path, metadata_filename, verbose=2)
+
+    assert "Number of duplicate metadata rows: 1" in output
+    assert "Number of metadata size mismatches: 1" in output
+    assert "first.jpg" in output
+    assert "second.jpg     10x10     10x30" in output
 
 
 def test_report_omits_empty_outstanding_checks_section(tmp_path: Path) -> None:
@@ -1569,6 +1658,7 @@ def test_generate_gallery_creates_expected_html(tmp_path: Path) -> None:
     gallery_filename = tmp_path / "index.html"
     (tmp_path / "books_books.jpg").touch()
     (tmp_path / "fallback_original.jpg").touch()
+    (tmp_path / "hidden.jpg").touch()
     with metadata_filename.open("w", newline="", encoding="utf-8") as metadata_file:
         writer = csv.DictWriter(metadata_file, fieldnames=[*csv_columns, "notes"])
         writer.writeheader()
@@ -1637,6 +1727,18 @@ def test_generate_gallery_creates_expected_html(tmp_path: Path) -> None:
         )
         writer.writerow(
             {
+                "timestamp": "2026-06-15T17:24:57.966360",
+                "status": "ok",
+                "original_filepath": str(tmp_path / "hidden.jpg"),
+                "original_filename": "hidden.jpg",
+                "clean_filename": "hidden.jpg",
+                "tags": "hidden",
+                "description": "This hidden file should not render.",
+                "hidden": "True",
+            }
+        )
+        writer.writerow(
+            {
                 "timestamp": "2026-06-15T17:21:57.966360",
                 "status": "error",
                 "original_filename": "error.jpg",
@@ -1664,7 +1766,27 @@ def test_generate_gallery_creates_expected_html(tmp_path: Path) -> None:
     assert "Mock description for fallback_original.jpg." in html
     assert "Keep this one." in html
     assert "This missing file should not render." not in html
+    assert "This hidden file should not render." not in html
     assert "This row should not render." not in html
+
+    generate_gallery(
+        metadata_filename,
+        gallery_filename,
+        include_hidden=True,
+    )
+    html = gallery_filename.read_text(encoding="utf-8")
+    assert "This hidden file should not render." in html
+    assert html.count('class="gallery-image row mb-4"') == 3
+
+    generate_gallery(
+        metadata_filename,
+        gallery_filename,
+        only_hidden=True,
+    )
+    html = gallery_filename.read_text(encoding="utf-8")
+    assert "This hidden file should not render." in html
+    assert "Mock description for books.jpg." not in html
+    assert html.count('class="gallery-image row mb-4"') == 1
 
 
 def test_review_crop_uses_stored_quad_in_perspective_mode(
@@ -1803,7 +1925,10 @@ def test_review_app_updates_one_based_metadata_row(
     assert "Delete" in response.text
     assert "Crop" in response.text
     assert 'data-crop-row="1"' in response.text
-    assert 'class="img-fluid crop-trigger" data-crop-row="1"' in response.text
+    assert (
+        'class="img-fluid crop-trigger" data-crop-row="1" loading="lazy"'
+        in response.text
+    )
     assert (
         'class="review-actions" role="group" aria-label="Review actions"'
         in response.text
@@ -1862,6 +1987,20 @@ def test_review_app_updates_one_based_metadata_row(
         in response.text
     )
     assert 'data-image-width="8" data-image-height="8"' in response.text
+    assert 'data-metadata-width="8" data-metadata-height="8"' in response.text
+    assert 'id="review-layout-summary"' in response.text
+    assert 'class="review-layout-summary"' in response.text
+    assert "Wall layout" not in response.text
+    assert "data-layout-total-count" in response.text
+    assert "data-layout-hidden-count" in response.text
+    assert "data-layout-visible-count" in response.text
+    assert "data-layout-double-wide-count" in response.text
+    assert "data-layout-cell-count" in response.text
+    assert "data-layout-divisibility" in response.text
+    assert "const inferReviewWallLayout" in response.text
+    assert "updateReviewLayoutSummary();" in response.text
+    assert "document.addEventListener('htmx:afterSettle', updateReviewState);" in response.text
+    assert "document.addEventListener('htmx:afterSwap', updateReviewState);" not in response.text
     assert (
         '<span class="image-dimensions"><span>8</span>x<span>8</span></span>'
         in response.text
@@ -1961,6 +2100,8 @@ def test_review_app_updates_one_based_metadata_row(
     assert reader.fieldnames is not None
     assert "quad" in reader.fieldnames
     assert json.loads(cropped_row["quad"]) == [[0, 0], [1, 0], [1, 1], [0, 1]]
+    assert cropped_row["width"] == "7"
+    assert cropped_row["height"] == "7"
 
     response = client.delete("/row/1")
     assert response.status_code == 200
@@ -2121,6 +2262,58 @@ def test_review_app_updates_one_based_metadata_row(
     assert (tmp_path / "memes" / "final_name.jpg").exists()
 
 
+def test_review_app_toggles_legacy_image_hidden_status(tmp_path: Path) -> None:
+    """Show legacy rows and persist hidden status from the review card."""
+    uploads_dir = tmp_path / "uploads"
+    uploads_dir.mkdir()
+    image_filename = uploads_dir / "sample.jpg"
+    Image.new("RGB", (8, 8), "red").save(image_filename)
+    metadata_filename = uploads_dir / "image_metadata.csv"
+    legacy_columns = [column for column in csv_columns if column != "hidden"]
+    with metadata_filename.open("w", newline="", encoding="utf-8") as metadata_file:
+        writer = csv.DictWriter(metadata_file, fieldnames=legacy_columns)
+        writer.writeheader()
+        writer.writerow(
+            {
+                "status": "ok",
+                "original_filepath": str(image_filename),
+                "original_filename": image_filename.name,
+                "clean_filename": image_filename.name,
+                REVIEW_ID_COLUMN: "1",
+            }
+        )
+
+    review_app.set_review_metadata(
+        metadata_filename,
+        write_test_stackmap(uploads_dir),
+    )
+    client = TestClient(review_app.app)
+
+    response = client.get("/")
+    assert response.status_code == 200
+    assert ">Hide</button>" in response.text
+    assert "Hidden</span>" not in response.text
+    assert 'class="gallery-image row mb-4 hidden-image"' not in response.text
+    assert "background-color: #fff0f2;" in response.text
+    assert "outline: 2px solid #c96b78;" in response.text
+    assert ".hidden-image img { opacity: 1; }" in response.text
+    assert ".hidden-image .form-control { background-color: #fff8f9; }" in response.text
+
+    response = client.post("/row/1/hidden")
+    assert response.status_code == 200
+    assert ">Show</button>" in response.text
+    assert "Hidden</span>" in response.text
+    assert 'class="gallery-image row mb-4 hidden-image"' in response.text
+    metadata_df = pd.read_csv(metadata_filename, keep_default_na=False)
+    assert str(metadata_df.loc[0, "hidden"]) == "True"
+
+    response = client.post("/row/1/hidden")
+    assert response.status_code == 200
+    assert ">Hide</button>" in response.text
+    metadata_df = pd.read_csv(metadata_filename, keep_default_na=False)
+    assert str(metadata_df.loc[0, "hidden"]) == "False"
+
+
 def test_review_uuid_survives_earlier_row_pruning(tmp_path: Path) -> None:
     """Save the intended stale card after an earlier metadata row is removed."""
     uploads_dir = tmp_path / "uploads"
@@ -2141,6 +2334,9 @@ def test_review_uuid_survives_earlier_row_pruning(tmp_path: Path) -> None:
     items = review_app.review_items(metadata_filename)
     second_review_id = items[1]["row_id"]
     assert second_review_id != "2"
+    metadata_df = pd.read_csv(metadata_filename, keep_default_na=False)
+    metadata_df.at[1, "description"] = "Preserve this calculated row."
+    metadata_df.to_csv(metadata_filename, index=False)
 
     first_image.unlink()
     assert prune_metadata_rows(metadata_filename, verbose=0) == 1
@@ -2406,6 +2602,124 @@ def test_prune_metadata_rows_removes_empty_metadata_file(
 
     assert prune_metadata_rows(metadata_filename, verbose=0) == 0
     assert not metadata_filename.exists()
+
+
+def test_prune_removes_entirely_uncomputed_existing_rows(tmp_path: Path) -> None:
+    """Drop blank review-created rows but retain expensive computed values."""
+    metadata_filename = tmp_path / "image_metadata.csv"
+    image_paths = [
+        tmp_path / "blank.jpg",
+        tmp_path / "quad.jpg",
+        tmp_path / "nsfw.jpg",
+    ]
+    for image_path in image_paths:
+        Image.new("RGB", (8, 8)).save(image_path)
+    fieldnames = [*csv_columns, "quad", "nsfw_score"]
+    with metadata_filename.open("w", newline="", encoding="utf-8") as metadata_file:
+        writer = csv.DictWriter(metadata_file, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(
+            [
+                {
+                    "status": "ok",
+                    "original_filepath": image_paths[0],
+                    "original_filename": image_paths[0].name,
+                },
+                {
+                    "status": "ok",
+                    "original_filepath": image_paths[1],
+                    "original_filename": image_paths[1].name,
+                    "quad": "[[0, 0], [1, 0], [1, 1], [0, 1]]",
+                },
+                {
+                    "status": "ok",
+                    "original_filepath": image_paths[2],
+                    "original_filename": image_paths[2].name,
+                    "nsfw_score": "0.25",
+                },
+            ]
+        )
+
+    assert prune_metadata_rows(metadata_filename, verbose=0) == 1
+
+    with metadata_filename.open(newline="", encoding="utf-8") as metadata_file:
+        rows = list(csv.DictReader(metadata_file))
+    assert [row["original_filename"] for row in rows] == ["quad.jpg", "nsfw.jpg"]
+
+
+def test_prune_prefers_complete_then_newer_duplicates_and_fixes_sizes(
+    tmp_path: Path,
+    run_cli: Callable[..., str],
+) -> None:
+    """Keep the best duplicate row and optionally repair its saved dimensions."""
+    uploads_dir = tmp_path / "uploads"
+    uploads_dir.mkdir()
+    complete_path = uploads_dir / "complete.jpg"
+    newer_path = uploads_dir / "newer.jpg"
+    Image.new("RGB", (20, 10)).save(complete_path)
+    Image.new("RGB", (10, 30)).save(newer_path)
+    metadata_filename = uploads_dir / "image_metadata.csv"
+    with metadata_filename.open("w", newline="", encoding="utf-8") as metadata_file:
+        writer = csv.DictWriter(metadata_file, fieldnames=csv_columns)
+        writer.writeheader()
+        writer.writerows(
+            [
+                {
+                    "timestamp": "2026-01-01T00:00:00",
+                    "status": "ok",
+                    "original_filepath": complete_path,
+                    "original_filename": complete_path.name,
+                    "width": "1",
+                    "height": "1",
+                    "category": "books",
+                    "genre": "reference",
+                    "description": "More complete row.",
+                },
+                {
+                    "timestamp": "2026-02-01T00:00:00",
+                    "status": "ok",
+                    "original_filepath": complete_path,
+                    "original_filename": complete_path.name,
+                    "width": "2",
+                    "height": "2",
+                    "category": "books",
+                },
+                {
+                    "timestamp": "2026-01-01T00:00:00",
+                    "status": "ok",
+                    "original_filepath": newer_path,
+                    "original_filename": newer_path.name,
+                    "width": "3",
+                    "height": "3",
+                    "category": "books",
+                    "description": "Older row.",
+                },
+                {
+                    "timestamp": "2026-02-01T00:00:00",
+                    "status": "ok",
+                    "original_filepath": newer_path,
+                    "original_filename": newer_path.name,
+                    "width": "4",
+                    "height": "4",
+                    "category": "books",
+                    "description": "Newer row.",
+                },
+            ]
+        )
+
+    output = run_cli("prune", str(uploads_dir), "--fix-sizes")
+
+    assert output == "removed 2 row(s) from image_metadata.csv\n"
+    with metadata_filename.open(newline="", encoding="utf-8") as metadata_file:
+        rows = list(csv.DictReader(metadata_file))
+    assert len(rows) == 2
+    rows_by_name = {row["original_filename"]: row for row in rows}
+    assert rows_by_name[complete_path.name]["description"] == "More complete row."
+    assert rows_by_name[complete_path.name]["width"] == "20"
+    assert rows_by_name[complete_path.name]["height"] == "10"
+    assert rows_by_name[newer_path.name]["description"] == "Newer row."
+    assert rows_by_name[newer_path.name]["width"] == "10"
+    assert rows_by_name[newer_path.name]["height"] == "30"
 
 
 def test_review_metadata_cleans_backup_on_keyboard_interrupt(
@@ -2789,6 +3103,56 @@ def test_wall_cli_dry_run_calculates_layout_without_writing(
 
     assert output == "1 images + 0 double-wide = 1 (5.0%)\n"
     assert not (uploads_dir / "index.html").exists()
+
+
+def test_wall_skips_hidden_images_and_counts_only_visible_cells(
+    tmp_path: Path,
+    run_cli: Callable[..., str],
+) -> None:
+    """Exclude hidden metadata rows from wall rendering and layout counts."""
+    uploads_dir = tmp_path / "books"
+    uploads_dir.mkdir()
+    visible_path = uploads_dir / "visible.jpg"
+    hidden_path = uploads_dir / "hidden.jpg"
+    Image.new("RGB", (10, 10)).save(visible_path)
+    Image.new("RGB", (30, 10)).save(hidden_path)
+    with (uploads_dir / "image_metadata.csv").open(
+        "w", newline="", encoding="utf-8"
+    ) as metadata_file:
+        writer = csv.DictWriter(metadata_file, fieldnames=csv_columns)
+        writer.writeheader()
+        writer.writerows(
+            [
+                {
+                    "status": "ok",
+                    "original_filepath": str(visible_path),
+                    "original_filename": visible_path.name,
+                },
+                {
+                    "status": "ok",
+                    "original_filepath": str(hidden_path),
+                    "original_filename": hidden_path.name,
+                    "hidden": "True",
+                },
+            ]
+        )
+
+    output = run_cli("wall", str(uploads_dir), "--no-preview")
+    html = (uploads_dir / "index.html").read_text(encoding="utf-8")
+
+    assert "1 images + 0 double-wide = 1 (5.0%)" in output
+    assert 'src="visible.jpg"' in html
+    assert 'src="hidden.jpg"' not in html
+
+    run_cli("wall", str(uploads_dir), "--include-hidden", "--no-preview")
+    html = (uploads_dir / "index.html").read_text(encoding="utf-8")
+    assert 'src="visible.jpg"' in html
+    assert 'src="hidden.jpg"' in html
+
+    run_cli("wall", str(uploads_dir), "--only-hidden", "--no-preview")
+    html = (uploads_dir / "index.html").read_text(encoding="utf-8")
+    assert 'src="visible.jpg"' not in html
+    assert 'src="hidden.jpg"' in html
 
 
 def test_wall_cli_uses_exif_orientation_and_reweighted_cell_aspect_ratio(
@@ -3329,6 +3693,7 @@ def test_shelve_appends_metadata_to_target_directory_after_unique_filename(
                 "filename_already_makes_sense": "True",
                 "tags": "books;mock",
                 "description": "Mock description.",
+                "hidden": "True",
             }
         )
 
@@ -3336,7 +3701,8 @@ def test_shelve_appends_metadata_to_target_directory_after_unique_filename(
     with target_metadata_filename.open(
         "w", newline="", encoding="utf-8"
     ) as metadata_file:
-        writer = csv.DictWriter(metadata_file, fieldnames=csv_columns)
+        legacy_columns = [column for column in csv_columns if column != "hidden"]
+        writer = csv.DictWriter(metadata_file, fieldnames=legacy_columns)
         writer.writeheader()
         writer.writerow(
             {
@@ -3358,6 +3724,7 @@ def test_shelve_appends_metadata_to_target_directory_after_unique_filename(
     assert appended_row["original_filename"] == "library_book2.jpg"
     assert appended_row["clean_filename"] == "library_book2.jpg"
     assert appended_row["description"] == "Mock description."
+    assert appended_row["hidden"] == "True"
 
 
 def test_rename_verbosity_two_prints_full_quoted_paths(
@@ -3539,6 +3906,73 @@ def test_tag_verbosity_zero_one_and_two(
     output = run_tag(uploads_dir, *verbosity_args)
 
     assert expected in output
+
+
+def test_tag_repairs_incomplete_row_without_wiping_expensive_fields(
+    tmp_path: Path,
+    run_tag: Callable[..., str],
+) -> None:
+    """Retag an incomplete row in place while preserving other calculations."""
+    uploads_dir = tmp_path / "uploads"
+    uploads_dir.mkdir()
+    image_path = uploads_dir / "ai.jpg"
+    Image.new("RGB", (10, 20), "white").save(image_path)
+    metadata_filename = uploads_dir / "image_metadata.csv"
+    fieldnames = [*csv_columns, "quad", "nsfw_score", "custom"]
+    review_id = str(uuid.uuid7())
+    saved_quad = "[[0, 0], [1, 0], [1, 1], [0, 1]]"
+    with metadata_filename.open("w", newline="", encoding="utf-8") as metadata_file:
+        writer = csv.DictWriter(metadata_file, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerow(
+            {
+                "status": "ok",
+                "original_filepath": image_path,
+                "original_filename": image_path.name,
+                REVIEW_ID_COLUMN: review_id,
+                "hidden": "True",
+                "quad": saved_quad,
+                "nsfw_score": "0.75",
+                "custom": "preserve me",
+            }
+        )
+
+    output = run_tag(uploads_dir, "-q")
+
+    assert "number of image files to tag: 1" in output
+    with metadata_filename.open(newline="", encoding="utf-8") as metadata_file:
+        rows = list(csv.DictReader(metadata_file))
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["category"] == "ai"
+    assert row["genre"] == "mock"
+    assert row["clean_filename"] == "robot_portrait.jpg"
+    assert row["description"] == "Mock description for ai.jpg."
+    assert row[REVIEW_ID_COLUMN] == review_id
+    assert row["hidden"] == "True"
+    assert row["quad"] == saved_quad
+    assert row["nsfw_score"] == "0.75"
+    assert row["custom"] == "preserve me"
+
+
+def test_tag_records_original_dimensions_before_model_resize(
+    tmp_path: Path,
+    run_tag: Callable[..., str],
+) -> None:
+    """Store source display dimensions instead of resized model-input dimensions."""
+    uploads_dir = tmp_path / "uploads"
+    uploads_dir.mkdir()
+    image_path = uploads_dir / "ai.jpg"
+    Image.new("RGB", (1000, 100)).save(image_path)
+
+    run_tag(uploads_dir, "-q")
+
+    with (uploads_dir / "image_metadata.csv").open(
+        newline="", encoding="utf-8"
+    ) as metadata_file:
+        row = next(csv.DictReader(metadata_file))
+    assert row["width"] == "1000"
+    assert row["height"] == "100"
 
 
 def test_tag_allows_instructions_filename_override(
@@ -3920,6 +4354,28 @@ def test_dedupe_cli_removes_duplicate_with_relative_default_output(
     duplicate = uploads_dir / "duplicate.jpg"
     Image.new("RGB", (600, 300), "white").save(kept)
     Image.new("RGB", (300, 1200), "black").save(duplicate)
+    metadata_filename = uploads_dir / "image_metadata.csv"
+    with metadata_filename.open("w", newline="", encoding="utf-8") as metadata_file:
+        writer = csv.DictWriter(metadata_file, fieldnames=csv_columns)
+        writer.writeheader()
+        writer.writerows(
+            [
+                {
+                    "status": "ok",
+                    "original_filepath": kept,
+                    "original_filename": kept.name,
+                    "clean_filename": kept.name,
+                    "hidden": "False",
+                },
+                {
+                    "status": "ok",
+                    "original_filepath": duplicate,
+                    "original_filename": duplicate.name,
+                    "clean_filename": duplicate.name,
+                    "hidden": "True",
+                },
+            ]
+        )
 
     monkeypatch.setattr(
         dedupe,
@@ -3957,6 +4413,8 @@ def test_dedupe_cli_removes_duplicate_with_relative_default_output(
     expected_action = "Right would remove" if dry_run else "Right removed"
     assert "data:image/png;base64," in review_html
     assert "Automatic CLIP match" in review_html
+    assert review_html.count(">Visible</span>") == 1
+    assert review_html.count(">Hidden</span>") == 1
     assert expected_action in review_html
     highlighted_action = f'<p class="filename-mismatch">{expected_action}</p>'
     assert (highlighted_action in review_html) is not dry_run
@@ -3967,6 +4425,10 @@ def test_dedupe_cli_removes_duplicate_with_relative_default_output(
         for encoded_thumbnail in encoded_thumbnails
     ]
     assert thumbnail_sizes == [(500, 250), (188, 750)]
+    with metadata_filename.open(newline="", encoding="utf-8") as metadata_file:
+        rows = list(csv.DictReader(metadata_file))
+    expected_hidden = "False" if dry_run else "True"
+    assert rows[0]["hidden"] == expected_hidden
 
 
 def test_generate_dedupe_review_sorts_and_highlights_actual_removals(
@@ -4101,6 +4563,7 @@ def test_dedupe_cli_passes_custom_thresholds_and_provider(
             "dry_run": True,
             "provider": "gemma",
             "filename_glob": None,
+                "metadata_filename": uploads_dir / "image_metadata.csv",
         }
     ]
 

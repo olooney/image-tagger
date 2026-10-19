@@ -155,6 +155,57 @@ def test_create_thumbnails_preserves_source_report_status(tmp_path: Path) -> Non
     )
 
 
+def test_create_thumbnails_omits_hidden_images_and_metadata(tmp_path: Path) -> None:
+    """Exclude hidden images and their rows from a thumbnail collection."""
+    source = tmp_path / "books"
+    destination = tmp_path / "book_thumbs"
+    source.mkdir()
+    visible_path = source / "visible.jpg"
+    hidden_path = source / "hidden.jpg"
+    Image.new("RGB", (20, 20), "white").save(visible_path)
+    Image.new("RGB", (20, 20), "black").save(hidden_path)
+    metadata_path = source / "image_metadata.csv"
+    with metadata_path.open("w", newline="", encoding="utf-8") as metadata_file:
+        writer = csv.DictWriter(
+            metadata_file,
+            fieldnames=[
+                "status",
+                "original_filepath",
+                "original_filename",
+                "clean_filename",
+                "hidden",
+            ],
+        )
+        writer.writeheader()
+        writer.writerows(
+            [
+                {
+                    "status": "ok",
+                    "original_filepath": visible_path,
+                    "original_filename": visible_path.name,
+                    "clean_filename": visible_path.name,
+                },
+                {
+                    "status": "ok",
+                    "original_filepath": hidden_path,
+                    "original_filename": hidden_path.name,
+                    "clean_filename": hidden_path.name,
+                    "hidden": "True",
+                },
+            ]
+        )
+
+    create_thumbnails(source, destination, verbose=0)
+
+    assert (destination / visible_path.name).is_file()
+    assert not (destination / hidden_path.name).exists()
+    with (destination / metadata_path.name).open(
+        newline="", encoding="utf-8"
+    ) as metadata_file:
+        rows = list(csv.DictReader(metadata_file))
+    assert [row["original_filename"] for row in rows] == [visible_path.name]
+
+
 def test_thumbnail_cli_uses_defaults_and_resolves_source_alias(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
