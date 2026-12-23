@@ -5,11 +5,13 @@ from typing import Any, cast
 import pandas as pd
 from PIL import Image, ImageOps
 
-from .constants import HIDDEN_COLUMN, REVIEW_ID_COLUMN
+from .constants import HIDDEN_COLUMN, PINNED_COLUMN, REVIEW_ID_COLUMN
 from .stackmap import StackMap
 from .tagging import (
     ensure_metadata_columns,
     ensure_metadata_review_ids,
+    flagged_metadata_paths,
+    metadata_flag_is_set,
     metadata_row_current_path,
     metadata_row_preference_key,
     new_metadata_review_id,
@@ -69,10 +71,14 @@ def prune_metadata_rows(
     ]
     preferred_by_path: dict[Path, tuple[int, dict[str, Any]]] = {}
     duplicate_positions: set[int] = set()
+    flags_by_path: dict[Path, set[str]] = {}
     for position, item in enumerate(metadata_rows):
         current_path = metadata_row_current_path(item)
         if current_path is None:
             continue
+        for column in (HIDDEN_COLUMN, PINNED_COLUMN):
+            if metadata_flag_is_set(item.get(column)):
+                flags_by_path.setdefault(current_path, set()).add(column)
         previous = preferred_by_path.get(current_path)
         if previous is None:
             preferred_by_path[current_path] = (position, item)
@@ -86,6 +92,10 @@ def prune_metadata_rows(
         else:
             duplicate_positions.add(position)
 
+    for filepath, flags in flags_by_path.items():
+        for column in flags:
+            preferred_by_path[filepath][1][column] = "True"
+
     for position, item in enumerate(metadata_rows):
         if position in duplicate_positions:
             if verbose >= 2:
@@ -95,7 +105,10 @@ def prune_metadata_rows(
                 )
             removed_count += 1
             continue
-        if metadata_row_is_entirely_uncomputed(item):
+        if (
+            not any(metadata_flag_is_set(item.get(column)) for column in (HIDDEN_COLUMN, PINNED_COLUMN))
+            and metadata_row_is_entirely_uncomputed(item)
+        ):
             if verbose >= 2:
                 print(
                     "removing uncomputed row: "
@@ -224,34 +237,47 @@ def append_shelved_metadata(
 ) -> None:
     """Append shelved image metadata to the target directory metadata file."""
     target_metadata_path = target.parent / source_metadata_path.name
-    ensure_metadata_review_ids(target_metadata_path)
-    if not target_metadata_path.is_file():
-        return
-    ensure_metadata_columns(target_metadata_path, [HIDDEN_COLUMN])
-
-    target_metadata_df = pd.read_csv(target_metadata_path, keep_default_na=False)
-    target_filenames = set()
-    for column in ["original_filename", "clean_filename"]:
-        if column in target_metadata_df:
-            target_filenames.update(
-                Path(value).name
-                for value in target_metadata_df[column].dropna()
-                if value
-            )
-    if target.name in target_filenames:
+    target_exists = target_metadata_path.is_file()
+    pinned = metadata_flag_is_set(row.get(PINNED_COLUMN))
+    if not target_exists and not pinned:
         return
 
     target_row = row.copy()
     target_row["original_filepath"] = os.fspath(target)
     target_row["original_filename"] = target.name
     target_row["clean_filename"] = target.name
-    target_row = target_row.reindex(target_metadata_df.columns)
-    if REVIEW_ID_COLUMN in target_row:
-        target_row[REVIEW_ID_COLUMN] = new_metadata_review_id()
+    target_row[REVIEW_ID_COLUMN] = new_metadata_review_id()
+    if target_exists:
+        ensure_metadata_review_ids(target_metadata_path)
+        ensure_metadata_columns(target_metadata_path, [HIDDEN_COLUMN, PINNED_COLUMN])
+        target_metadata_df = pd.read_csv(target_metadata_path, keep_default_na=False)
+        target_filenames = set()
+        for column in ["original_filename", "clean_filename"]:
+            if column in target_metadata_df:
+                target_filenames.update(
+                    Path(value).name
+                    for value in target_metadata_df[column].dropna()
+                    if value
+                )
+        if target.name in target_filenames:
+            if not pinned:
+                return
+            target_resolved = target.resolve()
+            matching_rows = [
+                position
+                for position, item in enumerate(target_metadata_df.to_dict("records"))
+                if metadata_row_current_path(item) == target_resolved
+            ]
+            if matching_rows:
+                target_metadata_df[PINNED_COLUMN] = target_metadata_df[PINNED_COLUMN].astype(object)
+                target_metadata_df.loc[matching_rows, PINNED_COLUMN] = "True"
+                target_metadata_df.to_csv(target_metadata_path, index=False)
+                return
+        target_row = target_row.reindex(target_metadata_df.columns)
     target_row.to_frame().T.to_csv(
         target_metadata_path,
         mode="a",
-        header=False,
+        header=not target_exists,
         index=False,
     )
 
@@ -280,6 +306,7 @@ def shelve_images(
         return
 
     metadata_df = pd.read_csv(csv_path)
+    pinned_paths = flagged_metadata_paths(csv_path, PINNED_COLUMN)
     display_directory = stackmap.filename.parent
     current_alias = _stackmap_alias_for_directory(stackmap, csv_path.parent)
     if verbose == 1:
@@ -358,6 +385,9 @@ def shelve_images(
             )
         try:
             if not dry_run:
+                if source.resolve() in pinned_paths:
+                    row = row.copy()
+                    row[PINNED_COLUMN] = "True"
                 source.rename(target)
                 append_shelved_metadata(row, target, csv_path)
             if verbose >= 1:

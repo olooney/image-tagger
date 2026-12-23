@@ -2328,6 +2328,49 @@ def test_review_app_toggles_legacy_image_hidden_status(
     assert str(metadata_df.loc[0, "hidden"]) == "False"
 
 
+def test_review_app_pins_and_unpins_legacy_image(tmp_path: Path) -> None:
+    """Migrate legacy metadata and persist both states of the pin control."""
+    image_path = tmp_path / "favorite.jpg"
+    Image.new("RGB", (8, 8)).save(image_path)
+    metadata_path = tmp_path / "image_metadata.csv"
+    pd.DataFrame(
+        [
+            {
+                "status": "ok",
+                "original_filepath": str(image_path),
+                "original_filename": image_path.name,
+                "description": "Keep this description",
+                REVIEW_ID_COLUMN: "1",
+            }
+        ]
+    ).to_csv(metadata_path, index=False)
+    review_app.ensure_review_metadata(metadata_path, [image_path])
+    assert "pinned" in pd.read_csv(metadata_path).columns
+    review_app.set_review_metadata(metadata_path, write_test_stackmap(tmp_path))
+    client = TestClient(review_app.app)
+
+    assert 'aria-pressed="false"' in client.get("/").text
+    response = client.post("/row/1/pinned", data={"description": "Unsaved edit"})
+    assert response.status_code == 200
+    assert 'aria-pressed="true"' in response.text
+    assert 'class="pin-toggle"' in response.text
+    assert '<path fill="currentColor"' in response.text
+    assert 'transform="rotate(' not in response.text
+    assert "<form" not in response.text
+    assert 'aria-pressed="true"' in client.get("/").text
+    metadata = pd.read_csv(metadata_path, keep_default_na=False)
+    assert str(metadata.loc[0, "pinned"]) == "True"
+    assert metadata.loc[0, "description"] == "Keep this description"
+
+    response = client.post("/row/1/pinned")
+    assert response.status_code == 200
+    assert 'aria-pressed="false"' in response.text
+    assert 'class="pin-toggle"' in response.text
+    assert 'transform="rotate(35 12 12)"' in response.text
+    assert '<path fill="none"' in response.text
+    assert str(pd.read_csv(metadata_path).loc[0, "pinned"]) == "False"
+
+
 def test_review_uuid_survives_earlier_row_pruning(tmp_path: Path) -> None:
     """Save the intended stale card after an earlier metadata row is removed."""
     uploads_dir = tmp_path / "uploads"
@@ -2659,6 +2702,36 @@ def test_prune_removes_entirely_uncomputed_existing_rows(tmp_path: Path) -> None
     with metadata_filename.open(newline="", encoding="utf-8") as metadata_file:
         rows = list(csv.DictReader(metadata_file))
     assert [row["original_filename"] for row in rows] == ["quad.jpg", "nsfw.jpg"]
+
+
+@pytest.mark.parametrize("flag", ["hidden", "pinned"])
+def test_prune_preserves_explicit_flags_on_live_images(tmp_path: Path, flag: str) -> None:
+    """Keep flag-only rows and merge a duplicate's flag into the best row."""
+    metadata_path = tmp_path / "image_metadata.csv"
+    pin_only = tmp_path / "pin-only.jpg"
+    duplicate = tmp_path / "duplicate.jpg"
+    missing = tmp_path / "missing.jpg"
+    pin_only.touch()
+    duplicate.touch()
+    pd.DataFrame(
+        [
+            {"original_filepath": str(pin_only), flag: "yes"},
+            {"original_filepath": str(duplicate), flag: "yes"},
+            {
+                "original_filepath": str(duplicate),
+                "description": "Retain this row",
+                "category": "books",
+            },
+            {"original_filepath": str(missing), flag: "yes"},
+        ]
+    ).fillna("").to_csv(metadata_path, index=False)
+
+    assert prune_metadata_rows(metadata_path) == 2
+    with metadata_path.open(newline="", encoding="utf-8") as metadata_file:
+        rows = list(csv.DictReader(metadata_file))
+    assert [Path(row["original_filepath"]) for row in rows] == [pin_only, duplicate]
+    assert [row[flag] for row in rows] == ["True", "True"]
+    assert rows[1]["description"] == "Retain this row"
 
 
 def test_prune_prefers_complete_then_newer_duplicates_and_fixes_sizes(
@@ -3174,6 +3247,44 @@ def test_wall_skips_hidden_images_and_counts_only_visible_cells(
     assert 'src="hidden.jpg"' in html
 
 
+def test_wall_cli_caps_cells_before_ordering_visible_images(
+    tmp_path: Path,
+    run_cli: Callable[..., str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fit wide pins and recent images into an exact visible wall budget."""
+    uploads_dir = tmp_path / "books"
+    uploads_dir.mkdir()
+    for filename in ("new.jpg", "older.jpg", "extra.jpg", "wide.jpg", "hidden.jpg"):
+        size = (300, 100) if filename in {"wide.jpg", "hidden.jpg"} else (100, 100)
+        Image.new("RGB", size).save(uploads_dir / filename)
+    pd.DataFrame(
+        [
+            {
+                "original_filepath": str(uploads_dir / "wide-original.jpg"),
+                "clean_filename": "wide.jpg",
+                "pinned": "yes",
+            },
+            {
+                "original_filepath": str(uploads_dir / "hidden.jpg"),
+                "pinned": "true",
+                "hidden": "1",
+            },
+        ]
+    ).fillna("").to_csv(uploads_dir / "image_metadata.csv", index=False)
+    monkeypatch.setattr(wall, "wall_added_time", lambda path: int(path.name == "new.jpg"))
+
+    output = run_cli(
+        "wall", str(uploads_dir), "--no-preview", "--order=name",
+        "--max-cells=4", "--keep-recent=1",
+    )
+    html = (uploads_dir / "index.html").read_text(encoding="utf-8")
+    assert "3 images + 1 double-wide = 4" in output
+    assert 'src="hidden.jpg"' not in html
+    assert html.index('src="new.jpg"') < html.index('src="wide.jpg"')
+    assert ('src="older.jpg"' in html) != ('src="extra.jpg"' in html)
+
+
 def test_wall_cli_uses_exif_orientation_and_reweighted_cell_aspect_ratio(
     tmp_path: Path,
     run_cli: Callable[..., str],
@@ -3677,9 +3788,11 @@ def test_shelve_verbosity_one_handles_shelves_outside_stackmap_directory(
     assert (diagrams_dir / source.name).is_file()
 
 
+@pytest.mark.parametrize("legacy_metadata_exists", [True, False])
 def test_shelve_appends_metadata_to_target_directory_after_unique_filename(
     tmp_path: Path,
     run_cli: Callable[..., str],
+    legacy_metadata_exists: bool,
 ) -> None:
     """Copy shelved metadata to target metadata with the final filename."""
     uploads_dir = tmp_path / "uploads"
@@ -3713,37 +3826,79 @@ def test_shelve_appends_metadata_to_target_directory_after_unique_filename(
                 "tags": "books;mock",
                 "description": "Mock description.",
                 "hidden": "True",
+                "pinned": "True",
             }
         )
 
     target_metadata_filename = books_dir / "image_metadata.csv"
-    with target_metadata_filename.open(
-        "w", newline="", encoding="utf-8"
-    ) as metadata_file:
-        legacy_columns = [column for column in csv_columns if column != "hidden"]
-        writer = csv.DictWriter(metadata_file, fieldnames=legacy_columns)
-        writer.writeheader()
-        writer.writerow(
-            {
-                "status": "ok",
-                "original_filepath": str(books_dir / "library_book.jpg"),
-                "original_filename": "library_book.jpg",
-                "clean_filename": "library_book.jpg",
-            }
-        )
+    if legacy_metadata_exists:
+        with target_metadata_filename.open(
+            "w", newline="", encoding="utf-8"
+        ) as metadata_file:
+            legacy_columns = [
+                column for column in csv_columns if column not in {"hidden", "pinned"}
+            ]
+            writer = csv.DictWriter(metadata_file, fieldnames=legacy_columns)
+            writer.writeheader()
+            writer.writerow(
+                {
+                    "status": "ok",
+                    "original_filepath": str(books_dir / "library_book.jpg"),
+                    "original_filename": "library_book.jpg",
+                    "clean_filename": "library_book.jpg",
+                }
+            )
 
     run_cli("shelve", str(uploads_dir))
 
     assert (books_dir / "library_book2.jpg").exists()
     with target_metadata_filename.open(newline="", encoding="utf-8") as metadata_file:
         rows = list(csv.DictReader(metadata_file))
-    assert len(rows) == 2
-    appended_row = rows[1]
+    assert len(rows) == (2 if legacy_metadata_exists else 1)
+    appended_row = rows[-1]
     assert appended_row["original_filepath"] == str(books_dir / "library_book2.jpg")
     assert appended_row["original_filename"] == "library_book2.jpg"
     assert appended_row["clean_filename"] == "library_book2.jpg"
     assert appended_row["description"] == "Mock description."
     assert appended_row["hidden"] == "True"
+    assert appended_row["pinned"] == "True"
+
+
+def test_shelve_merges_pin_from_duplicate_source_into_existing_destination_row(
+    tmp_path: Path,
+    run_cli: Callable[..., str],
+) -> None:
+    """Preserve the pin even if the moved row and destination row are unpinned."""
+    uploads_dir = tmp_path / "uploads"
+    books_dir = tmp_path / "books"
+    uploads_dir.mkdir()
+    books_dir.mkdir()
+    source = uploads_dir / "favorite.jpg"
+    target = books_dir / source.name
+    source.touch()
+    moving_row = {
+        "status": "ok",
+        "original_filepath": str(source),
+        "original_filename": source.name,
+        "clean_filename": source.name,
+        "category": "books",
+    }
+    pd.DataFrame([moving_row, {**moving_row, "pinned": True}]).fillna("").to_csv(
+        uploads_dir / "image_metadata.csv", index=False,
+    )
+    target_metadata = books_dir / "image_metadata.csv"
+    pd.DataFrame(
+        [{**moving_row, "original_filepath": str(target), "description": "Keep me"}]
+    ).to_csv(target_metadata, index=False)
+
+    run_cli("shelve", str(uploads_dir))
+
+    assert target.is_file()
+    with target_metadata.open(newline="", encoding="utf-8") as metadata_file:
+        rows = list(csv.DictReader(metadata_file))
+    assert len(rows) == 1
+    assert rows[0]["pinned"] == "True"
+    assert rows[0]["description"] == "Keep me"
 
 
 def test_rename_verbosity_two_prints_full_quoted_paths(
@@ -4448,6 +4603,54 @@ def test_dedupe_cli_removes_duplicate_with_relative_default_output(
         rows = list(csv.DictReader(metadata_file))
     expected_hidden = "False" if dry_run else "True"
     assert rows[0]["hidden"] == expected_hidden
+
+
+@pytest.mark.parametrize("survivor_has_row", [False, True])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_dedupe_transfers_explicit_flags_after_removal(
+    tmp_path: Path,
+    survivor_has_row: bool,
+    dry_run: bool,
+) -> None:
+    """Collapse duplicates normally and transfer flags only after removal."""
+    kept = tmp_path / "kept.jpg"
+    duplicate = tmp_path / "duplicate.jpg"
+    for image_path in (kept, duplicate):
+        Image.new("RGB", (8, 8)).save(image_path)
+    metadata_path = tmp_path / "image_metadata.csv"
+    rows = [{"original_filepath": str(duplicate), "pinned": "yes", "hidden": "True"}]
+    if survivor_has_row:
+        rows.append({"original_filepath": str(kept), "pinned": "False"})
+    pd.DataFrame(rows).fillna("").to_csv(metadata_path, index=False)
+    original_metadata = metadata_path.read_bytes()
+    match = ImageDuplicateMatch(
+        score=1.0,
+        left_path=kept,
+        right_path=duplicate,
+        decision_source="clip",
+    )
+
+    dedupe_images(
+        tmp_path,
+        dedupe_new_image_matches_func=lambda *args, **kwargs: [match],
+        send2trash_func=Path.unlink,
+        dry_run=dry_run,
+        verbose=0,
+    )
+
+    assert kept.is_file()
+    assert duplicate.is_file() is dry_run
+    report = (tmp_path / DEDUPE_REVIEW_FILENAME).read_text(encoding="utf-8")
+    assert ("Right would remove" if dry_run else "Right removed") in report
+    if dry_run:
+        assert metadata_path.read_bytes() == original_metadata
+    else:
+        with metadata_path.open(newline="", encoding="utf-8") as metadata_file:
+            survivor = next(
+                row for row in csv.DictReader(metadata_file)
+                if row["original_filepath"] == str(kept)
+            )
+        assert survivor["pinned"] == survivor["hidden"] == "True"
 
 
 def test_generate_dedupe_review_sorts_and_highlights_actual_removals(

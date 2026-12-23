@@ -174,6 +174,7 @@ def test_create_thumbnails_omits_hidden_images_and_metadata(tmp_path: Path) -> N
                 "original_filename",
                 "clean_filename",
                 "hidden",
+                "pinned",
             ],
         )
         writer.writeheader()
@@ -184,6 +185,7 @@ def test_create_thumbnails_omits_hidden_images_and_metadata(tmp_path: Path) -> N
                     "original_filepath": visible_path,
                     "original_filename": visible_path.name,
                     "clean_filename": visible_path.name,
+                    "pinned": "True",
                 },
                 {
                     "status": "ok",
@@ -191,6 +193,7 @@ def test_create_thumbnails_omits_hidden_images_and_metadata(tmp_path: Path) -> N
                     "original_filename": hidden_path.name,
                     "clean_filename": hidden_path.name,
                     "hidden": "True",
+                    "pinned": "True",
                 },
             ]
         )
@@ -204,6 +207,7 @@ def test_create_thumbnails_omits_hidden_images_and_metadata(tmp_path: Path) -> N
     ) as metadata_file:
         rows = list(csv.DictReader(metadata_file))
     assert [row["original_filename"] for row in rows] == [visible_path.name]
+    assert rows[0]["pinned"] == "True"
 
 
 def test_thumbnail_cli_uses_defaults_and_resolves_source_alias(

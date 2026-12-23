@@ -153,6 +153,10 @@ Both `review` and `run` accept `--nsfw-show-threshold` (default `0.1`) and
 `--nsfw-highlight-threshold` (default `0.2`); thresholds are probabilities from
 `0` to `1`, checked before rounding.
 
+Click the pin in the top-right corner of an image card to toggle its `pinned`
+status in the metadata CSV. Pins carry over when shelving images or copying visible
+images with `thumbnail`. A hidden image stays hidden even when pinned.
+
 ![Image review interface](docs/review_screenshot.png)
 
 It also provides an interactive crop tool that can crop, resize, and either
@@ -166,15 +170,27 @@ automatically or manually apply perspective transforms to images.
 `image-tagger dedupe` removes duplicate images under `DIRECTORY`. CLIP scores at or
 above `--automatic-threshold` are removed automatically; scores at or above
 `--llm-threshold` are confirmed by the selected vision model before removal.
+Pins and hiding do not change which copy is kept. After removal, the surviving
+image inherits each flag that was set on either copy.
 It maintains a cache of already compared images to avoid doing the full $O(n^2)$
 comparison each time
 ([example](https://olooney.github.io/image-tagger/docs/example/dedupe_review.html)).
 
-`image-tagger wall` creates an `index.html` image wall directly from every supported image
-under `DIRECTORY`. It uses relative image paths, computes a median image aspect
+`image-tagger wall` creates an `index.html` image wall from supported, non-hidden images
+under `DIRECTORY` by default. It uses relative image paths, computes a median image aspect
 ratio up front, and displays the images in equal-sized grid cells with a
 click-to-open full-size overlay
 ([example](https://olooney.github.io/image-tagger/docs/example/wall.html)).
+
+Use `image-tagger wall books --max-cells=1260 --keep-recent=50` to cap the wall at
+1260 cells, with double-wide images counting as two. It includes visible pins first,
+then fits as many of the 50 most recently added visible images as possible (including
+pins in that count), and randomly fills the remaining cells before applying `--order`.
+Recency uses file creation time where available, otherwise modification time. The
+random sample is independent of `--seed`, which controls ordering only. A wall can
+be smaller than the cap if not enough images fit. If the visible pins alone exceed
+the cap, the command reports an error. `--max-cells` applies only to visible walls.
+
 Experimental: use `--order grid` with `wall` to arrange the wall by CLIP similarity.
 This attempts to put semantically related images close together. Whether this results
 in more or less interesting image walls is debatable, but clusters are apparent in

@@ -11,7 +11,10 @@
                         <button type="button" class="btn btn-sm btn-outline-secondary accept-filename" data-accept-filename="{{ item.current_filename }}" aria-label="Use current filename as clean filename" title="Use current filename as clean filename">&#10003;</button>
                     {% endif %}
                 </span>
-                <span class="image-dimensions"><span{% if item.display_width > 2000 %} class="filename-mismatch"{% endif %}>{{ item.display_width }}</span>x<span{% if item.display_height > 2000 %} class="filename-mismatch"{% endif %}>{{ item.display_height }}</span></span>
+                <span class="image-heading-details">
+                    <span class="image-dimensions"><span{% if item.display_width > 2000 %} class="filename-mismatch"{% endif %}>{{ item.display_width }}</span>x<span{% if item.display_height > 2000 %} class="filename-mismatch"{% endif %}>{{ item.display_height }}</span></span>
+                    {% include "review_pin.html" %}
+                </span>
             </h2>
             <div class="review-actions" role="group" aria-label="Review actions">
                 <button type="submit" class="btn btn-primary" disabled>Save</button>

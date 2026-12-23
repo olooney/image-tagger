@@ -26,9 +26,11 @@ from .constants import (
     DEDUPE_REVIEW_FILENAME,
     DEFAULT_AUTOMATIC_THRESHOLD,
     DEFAULT_LLM_THRESHOLD,
+    HIDDEN_COLUMN,
     METADATA_FILENAME,
+    PINNED_COLUMN,
 )
-from .tagging import hidden_metadata_paths, set_metadata_path_hidden
+from .tagging import flagged_metadata_paths, hidden_metadata_paths, set_metadata_path_flags
 from .util import Pathish, display_file_operation, quote_display_path
 from .vision import VisionModelProvider
 
@@ -159,6 +161,10 @@ def dedupe_images(
         else directory_path / METADATA_FILENAME
     )
     hidden_paths = hidden_metadata_paths(metadata_path)
+    paths_by_flag = {
+        HIDDEN_COLUMN: hidden_paths,
+        PINNED_COLUMN: flagged_metadata_paths(metadata_path, PINNED_COLUMN),
+    }
     image_paths = sorted(find_images_func(directory_path))
     if verbose == 1:
         print(f"working in {quote_display_path(directory_path)}")
@@ -239,26 +245,36 @@ def dedupe_images(
             )
         try:
             if not dry_run:
+                kept_path, duplicate_path = kept.resolve(), duplicate.resolve()
                 try:
                     send2trash_func(duplicate)
                 except TrashPermissionError:
                     duplicate.unlink()
-                if (
-                    kept.resolve() in hidden_paths
-                    or duplicate.resolve() in hidden_paths
-                ):
-                    set_metadata_path_hidden(metadata_path, kept)
-            removed_paths.add(duplicate)
-            removed = not dry_run
+                removed_paths.add(duplicate)
+                removed = True
+                inherited_flags = [
+                    column
+                    for column, paths in paths_by_flag.items()
+                    if kept_path in paths or duplicate_path in paths
+                ]
+                if inherited_flags:
+                    set_metadata_path_flags(metadata_path, kept, inherited_flags)
+                    for column in inherited_flags:
+                        paths_by_flag[column].add(kept_path)
+            else:
+                removed_paths.add(duplicate)
             if verbose >= 1:
                 print("success!")
         except Exception:
             removal_failed = True
-            action = _duplicate_removal_action(
-                review_entry.duplicate_side,
-                dry_run=False,
-                removed=False,
-            )
+            if removed:
+                action += "; could not transfer metadata flags"
+            else:
+                action = _duplicate_removal_action(
+                    review_entry.duplicate_side,
+                    dry_run=False,
+                    removed=False,
+                )
             if verbose >= 1:
                 print("error!")
             else:

@@ -50,6 +50,11 @@ csv_columns = CSV_COLUMNS
 
 def is_hidden_metadata_value(value: Any) -> bool:
     """Return whether a metadata value explicitly marks an image hidden."""
+    return metadata_flag_is_set(value)
+
+
+def metadata_flag_is_set(value: Any) -> bool:
+    """Return whether a metadata flag is explicitly true."""
     return str(value).strip().casefold() in {"1", "true", "yes"}
 
 
@@ -85,34 +90,40 @@ def metadata_row_preference_key(
 
 def hidden_metadata_paths(metadata_filename: Pathish | None) -> set[Path]:
     """Return resolved image paths explicitly marked hidden in metadata."""
+    return flagged_metadata_paths(metadata_filename, HIDDEN_COLUMN)
+
+
+def flagged_metadata_paths(metadata_filename: Pathish | None, column: str) -> set[Path]:
+    """Return resolved image paths explicitly marked in a boolean CSV column."""
     if metadata_filename is None:
         return set()
     metadata_path = Path(metadata_filename)
     if not metadata_path.is_file():
         return set()
 
-    hidden_paths: set[Path] = set()
+    flagged_paths: set[Path] = set()
     with metadata_path.open(newline="", encoding="utf-8") as metadata_file:
         for row in csv.DictReader(metadata_file):
-            if not is_hidden_metadata_value(row.get("hidden", "")):
+            if not metadata_flag_is_set(row.get(column, "")):
                 continue
             original_filepath = row.get("original_filepath", "").strip()
             if not original_filepath:
                 continue
             original_path = Path(original_filepath)
-            hidden_paths.add(original_path.resolve())
+            flagged_paths.add(original_path.resolve())
             clean_filename = row.get("clean_filename", "").strip()
             if clean_filename:
-                hidden_paths.add(original_path.with_name(clean_filename).resolve())
-    return hidden_paths
+                flagged_paths.add(original_path.with_name(clean_filename).resolve())
+    return flagged_paths
 
 
-def set_metadata_path_hidden(metadata_filename: Pathish, image_path: Pathish) -> bool:
-    """Mark metadata rows representing one image path as hidden."""
+def set_metadata_path_flags(
+    metadata_filename: Pathish,
+    image_path: Pathish,
+    columns: list[str],
+) -> None:
+    """Set explicit flags on the image's rows, adding a row if needed."""
     metadata_path = Path(metadata_filename)
-    if not metadata_path.is_file():
-        return False
-    ensure_metadata_columns(metadata_path, [HIDDEN_COLUMN])
     metadata_df = pd.read_csv(metadata_path, keep_default_na=False)
     target_path = Path(image_path).resolve()
     matching_indices: list[Hashable] = []
@@ -128,12 +139,23 @@ def set_metadata_path_hidden(metadata_filename: Pathish, image_path: Pathish) ->
         if target_path in candidate_paths:
             matching_indices.append(index)
     if not matching_indices:
-        return False
-    metadata_df[HIDDEN_COLUMN] = metadata_df[HIDDEN_COLUMN].astype(object)
-    for index in matching_indices:
-        metadata_df.at[index, HIDDEN_COLUMN] = "True"
+        new_row = dict.fromkeys(metadata_df.columns, "")
+        new_row.update(
+            {
+                "status": "ok",
+                "original_filepath": os.fspath(target_path),
+                "original_filename": target_path.name,
+                REVIEW_ID_COLUMN: new_metadata_review_id(),
+            }
+        )
+        matching_indices.append(len(metadata_df))
+        metadata_df = pd.concat([metadata_df, pd.DataFrame([new_row])], ignore_index=True)
+    for column in columns:
+        if column not in metadata_df:
+            metadata_df[column] = ""
+        metadata_df[column] = metadata_df[column].astype(object)
+        metadata_df.loc[matching_indices, column] = "True"
     metadata_df.to_csv(metadata_path, index=False)
-    return True
 
 
 def image_tag_response_model(categories: list[str]) -> type[BaseModel]:

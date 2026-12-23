@@ -3,5 +3,6 @@
         "fspath",
         "LANCZOS",
         "Pathish"
-    ]
+    ],
+    "python-envs.defaultEnvManager": "ms-python.python:venv"
 }

@@ -29,6 +29,7 @@ from send2trash import send2trash
 from . import transform
 from .constants import (
     HIDDEN_COLUMN,
+    PINNED_COLUMN,
     REVIEW_ID_COLUMN,
     WALL_DOUBLE_WIDE_THRESHOLD,
     WALL_LAYOUT_MAX_PASSES,
@@ -41,7 +42,7 @@ from .tagging import (
     ensure_metadata_columns,
     ensure_metadata_review_ids,
     find_images,
-    is_hidden_metadata_value,
+    metadata_flag_is_set,
     new_metadata_review_id,
 )
 from .util import Pathish, make_unique
@@ -53,6 +54,7 @@ template_environment = jinja2.Environment(
 )
 page_template = template_environment.get_template("review.html")
 card_template = template_environment.get_template("review_card.html")
+pin_template = template_environment.get_template("review_pin.html")
 app = FastAPI(title="Image Metadata Review")
 LOGGER: logging.Logger = logging.getLogger(__name__)
 FULL_QUAD: str = json.dumps([[0, 0], [1, 0], [1, 1], [0, 1]])
@@ -396,7 +398,8 @@ def review_items(metadata_path: Path) -> list[dict[str, Any]]:
         )
         item["current_filename"] = image_path.name
         item["clean_filename"] = str(item.get("clean_filename", ""))
-        item[HIDDEN_COLUMN] = is_hidden_metadata_value(item.get(HIDDEN_COLUMN, ""))
+        item[HIDDEN_COLUMN] = metadata_flag_is_set(item.get(HIDDEN_COLUMN, ""))
+        item[PINNED_COLUMN] = metadata_flag_is_set(item.get(PINNED_COLUMN, ""))
         item["quad"] = str(item.get("quad", "")).strip()
         item["nsfw_percentage"] = None
         item["nsfw_highlight"] = False
@@ -548,30 +551,30 @@ def delete_metadata_row_image(metadata_path: Path, row_id: str) -> None:
             time.sleep(0.25)
 
 
-def toggle_metadata_row_hidden(metadata_path: Path, row_id: str) -> None:
-    """Toggle and persist the hidden status for one review row."""
+def toggle_metadata_row_flag(metadata_path: Path, row_id: str, column: str) -> bool:
+    """Toggle and persist a boolean field for one review row."""
     ensure_metadata_review_ids(metadata_path)
-    ensure_metadata_columns(metadata_path, [HIDDEN_COLUMN])
+    ensure_metadata_columns(metadata_path, [column])
     if not metadata_path.is_file():
         raise ValueError(f"Metadata file not found: {metadata_path}")
 
     metadata_df = pd.read_csv(metadata_path, keep_default_na=False)
     row_index = metadata_row_index(metadata_df, row_id)
-    metadata_df[HIDDEN_COLUMN] = metadata_df[HIDDEN_COLUMN].astype(object)
-    metadata_df.at[row_index, HIDDEN_COLUMN] = str(
-        not is_hidden_metadata_value(metadata_df.at[row_index, HIDDEN_COLUMN])
-    )
+    metadata_df[column] = metadata_df[column].astype(object)
+    enabled = not metadata_flag_is_set(metadata_df.at[row_index, column])
+    metadata_df.at[row_index, column] = str(enabled)
 
     backup_path = metadata_path.with_suffix(f"{metadata_path.suffix}.bak")
     shutil.copy2(metadata_path, backup_path)
     for attempt in range(5):
         try:
             metadata_df.to_csv(metadata_path, index=False)
-            return
+            break
         except PermissionError:
             if attempt == 4:
                 raise
             time.sleep(0.25)
+    return enabled
 
 
 def render_card(
@@ -706,7 +709,7 @@ async def toggle_hidden(row_id: str) -> Any:
     """Toggle one image's hidden status and return its refreshed card."""
     metadata_path = review_metadata_path()
     try:
-        toggle_metadata_row_hidden(metadata_path, row_id)
+        toggle_metadata_row_flag(metadata_path, row_id, HIDDEN_COLUMN)
         item = next(
             item for item in review_items(metadata_path) if item["row_id"] == row_id
         )
@@ -722,6 +725,17 @@ async def toggle_hidden(row_id: str) -> Any:
             f"Could not toggle hidden status: {error}",
             status_code=500,
         )
+
+
+@app.post("/row/{row_id}/pinned", response_class=HTMLResponse, response_model=None)
+async def toggle_pinned(row_id: str) -> str | PlainTextResponse:
+    """Toggle one image's pin and return just the updated control."""
+    try:
+        pinned = toggle_metadata_row_flag(review_metadata_path(), row_id, PINNED_COLUMN)
+        return pin_template.render(item={"row_id": row_id, PINNED_COLUMN: pinned})
+    except Exception as error:
+        LOGGER.exception("Failed to toggle pin for review row %s.", row_id)
+        return PlainTextResponse(f"Could not toggle pin: {error}", status_code=500)
 
 
 @app.get("/row/{row_id}/clip")

@@ -352,6 +352,8 @@ def wall(args: argparse.Namespace) -> None:
         dry_run=args.dry_run,
         include_hidden=args.include_hidden,
         only_hidden=args.only_hidden,
+        max_cells=args.max_cells,
+        keep_recent=args.keep_recent,
     )
     if args.preview and not args.dry_run:
         preview(output_filename)
@@ -735,6 +737,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--divisible-zoom",
         action="store_true",
         help="Restrict zoom to column counts that evenly divide 1260.",
+    )
+    wall_parser.add_argument(
+        "--max-cells",
+        type=nonnegative_int_arg,
+        help="Randomly fill up to this many cells after including visible pinned and recent images.",
+    )
+    wall_parser.add_argument(
+        "--keep-recent",
+        type=nonnegative_int_arg,
+        default=0,
+        help="Prioritize this many newest images when using --max-cells (default: 0).",
     )
     wall_parser.add_argument(
         "--preview", action=argparse.BooleanOptionalAction, default=True

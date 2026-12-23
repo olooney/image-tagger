@@ -107,6 +107,7 @@ WALL_LAYOUT_MAX_PASSES: int = 3
 
 REVIEW_ID_COLUMN: str = "_review_id"
 HIDDEN_COLUMN: str = "hidden"
+PINNED_COLUMN: str = "pinned"
 
 CSV_COLUMNS: list[str] = [
     "timestamp",
@@ -126,6 +127,7 @@ CSV_COLUMNS: list[str] = [
     "tags",
     "description",
     HIDDEN_COLUMN,
+    PINNED_COLUMN,
     REVIEW_ID_COLUMN,
 ]
 

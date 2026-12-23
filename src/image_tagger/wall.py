@@ -18,13 +18,14 @@ from .constants import (
     CLIP_MODEL,
     DEFAULT_WALL_ASSUMED_COLUMNS,
     DEDUPE_EMBEDDINGS_FILENAME,
+    PINNED_COLUMN,
     WALL_DIVISIBLE_ZOOM_LEVELS,
     WALL_DOUBLE_WIDE_THRESHOLD,
     WALL_LAYOUT_MAX_PASSES,
     WALL_TITLE_TEMPLATE,
 )
 from .grid import arrange_clip_grid
-from .tagging import hidden_metadata_paths
+from .tagging import flagged_metadata_paths, hidden_metadata_paths
 from .util import Pathish, quote_display_path
 
 
@@ -118,6 +119,62 @@ def infer_wall_layout(
 def paths_with_mtime(filepaths: Iterable[Pathish]) -> list[tuple[float, Path]]:
     """Return file paths paired with their modification times."""
     return [(Path(filepath).stat().st_mtime, Path(filepath)) for filepath in filepaths]
+
+
+def wall_added_time(filepath: Path) -> int:
+    """Return the file creation time, falling back to modification time."""
+    stat = filepath.stat()
+    return getattr(stat, "st_birthtime_ns", stat.st_mtime_ns)
+
+
+def select_wall_paths(
+    filepaths: list[Path],
+    double_wide_paths: set[Path],
+    pinned_paths: set[Path],
+    max_cells: int,
+    keep_recent: int,
+) -> list[Path]:
+    """Fill a wall budget with pins, recent images, then random images."""
+    selected = {filepath for filepath in filepaths if filepath.resolve() in pinned_paths}
+    pinned_cells = len(selected) + len(selected & double_wide_paths)
+    if pinned_cells > max_cells:
+        raise ValueError(f"Pinned images need {pinned_cells} cells but --max-cells is {max_cells}.")
+    remaining = max_cells - pinned_cells
+
+    if keep_recent and remaining:
+        recent = sorted(
+            filepaths,
+            key=lambda filepath: (wall_added_time(filepath), filepath),
+            reverse=True,
+        )[:keep_recent]
+        for filepath in recent:
+            cost = 2 if filepath in double_wide_paths else 1
+            if filepath not in selected and cost <= remaining:
+                selected.add(filepath)
+                remaining -= cost
+
+    candidates = [filepath for filepath in filepaths if filepath not in selected]
+    random.shuffle(candidates)
+    sampled_single = None
+    skipped_double = None
+    for filepath in candidates:
+        if not remaining:
+            break
+        if filepath in double_wide_paths:
+            if remaining == 1:
+                skipped_double = filepath
+                continue
+            remaining -= 2
+        else:
+            remaining -= 1
+            sampled_single = filepath
+        selected.add(filepath)
+
+    # Recover a stranded cell without replacing a pin or a recent image.
+    if remaining == 1 and sampled_single is not None and skipped_double is not None:
+        selected.remove(sampled_single)
+        selected.add(skipped_double)
+    return [filepath for filepath in filepaths if filepath in selected]
 
 
 def seeded_wall_sort_key(
@@ -301,10 +358,16 @@ def generate_wall(
     dry_run: bool = False,
     include_hidden: bool = False,
     only_hidden: bool = False,
+    max_cells: int | None = None,
+    keep_recent: int = 0,
 ) -> Path:
     """Generate a static image wall HTML file."""
     if include_hidden and only_hidden:
         raise ValueError("include_hidden and only_hidden are mutually exclusive")
+    if (max_cells is not None and max_cells < 0) or keep_recent < 0:
+        raise ValueError("Wall cell and recent-image limits must be non-negative.")
+    if max_cells is not None and (include_hidden or only_hidden):
+        raise ValueError("--max-cells can only be used with visible images.")
     if find_images_func is None:
         from .tagging import find_images
 
@@ -326,6 +389,19 @@ def generate_wall(
         filepaths = [
             filepath for filepath in filepaths if filepath.resolve() not in hidden_paths
         ]
+    aspect_ratios = image_aspect_ratios(filepaths)
+    aspect_ratio, double_wide_paths = infer_wall_layout(
+        aspect_ratios,
+        double_wide_threshold,
+    )
+    if max_cells is not None:
+        filepaths = select_wall_paths(
+            filepaths,
+            double_wide_paths,
+            flagged_metadata_paths(metadata_filename, PINNED_COLUMN),
+            max_cells,
+            keep_recent,
+        )
     if order == "name":
         filepaths.sort(key=lambda filepath: filepath.name.casefold())
     elif order == "date":
@@ -344,11 +420,6 @@ def generate_wall(
             )
     elif order != "grid":
         raise ValueError(f"Unsupported wall order: {order}")
-    aspect_ratios = image_aspect_ratios(filepaths)
-    aspect_ratio, double_wide_paths = infer_wall_layout(
-        aspect_ratios,
-        double_wide_threshold,
-    )
     if order == "grid":
         filepaths = clip_grid_wall_order(
             filepaths,
